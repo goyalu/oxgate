@@ -89,14 +89,69 @@ pub fn analyze_js_complexity(rel_path: &str, source: &str) -> Option<Vec<Functio
     )
 }
 
-fn normalized_comments(source: &str, comments: &[oxc_ast::ast::Comment]) -> Vec<String> {
+fn extract_ident_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            tokens.push(&text[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn comment_anchor(source: &str, comment: &oxc_ast::ast::Comment) -> Vec<String> {
+    let start = (comment.span.start as usize).min(source.len());
+    let end = (comment.span.end as usize).min(source.len());
+    let line_start = source[..start].rfind('\n').map_or(0, |nl| nl + 1);
+    let before = source[line_start..start].trim();
+    if !before.is_empty() {
+        // Inline comment: anchor to the last few identifier/keyword tokens preceding it on the
+        // same line so relocating a suppression to another statement is detected.
+        let toks = extract_ident_tokens(before);
+        let skip = toks.len().saturating_sub(3);
+        return toks[skip..].iter().map(|s| (*s).to_string()).collect();
+    }
+
+    // Standalone comment: anchor to the first few identifier/keyword tokens following it
+    // (skipping blank lines / adjacent comments) so moving a next-line directive is detected.
+    let rest = &source[end..];
+    for line in rest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            continue;
+        }
+        let toks = extract_ident_tokens(trimmed);
+        if !toks.is_empty() {
+            return toks.into_iter().take(3).map(ToString::to_string).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn normalized_comments(
+    source: &str,
+    comments: &[oxc_ast::ast::Comment],
+) -> Vec<(String, Vec<String>)> {
     comments
         .iter()
         .map(|c| {
             let span = c.content_span();
             let start = (span.start as usize).min(source.len());
             let end = (span.end as usize).min(source.len());
-            normalize_ws(source.get(start..end).unwrap_or(""))
+            let body = normalize_ws(source.get(start..end).unwrap_or(""));
+            let anchor = comment_anchor(source, c);
+            (body, anchor)
         })
         .collect()
 }
@@ -1098,6 +1153,12 @@ const x = a
             "const out = arr.sort(); // oxgate-ignore S2871\n",
             "const out = arr.sort();\n"
         ));
+        // Relocating a suppression comment to a different statement must NOT be formatting-only.
+        assert!(!is_formatting_only_js_change(
+            "src/a.js",
+            "export function f(arr) {\n  return arr.sort(); // oxgate-ignore S2871\n}\n",
+            "export function f(arr) { // oxgate-ignore S2871\n  return arr.sort();\n}\n"
+        ));
         // Re-indenting an unchanged comment IS still formatting-only.
         assert!(is_formatting_only_js_change(
             "src/a.js",
@@ -1125,5 +1186,68 @@ const handlers = {
             names,
             vec!["handleRequest", "#privateStep", "arrowField", "onEvent", "onArrow"]
         );
+    }
+
+    #[test]
+    fn method_calling_same_named_external_fn_is_not_counted_as_recursion_and_computed_keys_are_analyzed()
+     {
+        // `render()` inside class method `render` calls a separate lexical function (not recursion),
+        // so 15 complexity points stays at 15 (does NOT cross default threshold of 15).
+        // Meanwhile the IIFE arrow inside the computed method key has score 16 and MUST be reported.
+        let code = r"
+function render() { return 0; }
+class View {
+    render(a, b, c, d, e) {
+        render();
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        if (e) {
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    [(() => {
+        let n = 0;
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        if (e) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (a) { n += 2; }
+        return n;
+    })()]() {
+        return 1;
+    }
+}
+";
+        let cfg = JsAnalyzerConfig::default();
+        let out = analyze_js_file("src/view.js", Some("demo"), code, false, &cfg);
+        let render_fn = out
+            .function_complexities
+            .iter()
+            .find(|f| f.name == "render" && f.header_span.start_line == 4)
+            .unwrap();
+        assert_eq!(render_fn.score, 15, "bare external render() must not add recursion penalty");
+        let cc_findings: Vec<&Finding> =
+            out.findings.iter().filter(|f| f.rule_id == "js/cognitive-complexity").collect();
+        assert_eq!(
+            cc_findings.len(),
+            1,
+            "only computed-key arrow should exceed 15: {cc_findings:?}"
+        );
+        assert!(cc_findings[0].message.contains("from 16 to"));
     }
 }
