@@ -148,6 +148,89 @@ pub fn git_new_code(repo_root: &Path, base_ref: &str) -> Result<NewCodeMap, Diff
     Ok(parse_unified_diff(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Resolve a git revision directly to its full commit SHA, returning `None` if it does not exist
+/// (e.g., `HEAD` on an unborn branch or `MERGE_HEAD` outside a merge).
+pub fn resolve_git_rev(repo_root: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "rev-parse", "--verify", "--quiet", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+/// Resolve the comparison base for `oxgate check --staged`.
+///
+/// Precedence:
+/// 1. Explicit `--base <ref>` (errors if the ref does not resolve).
+/// 2. `MERGE_HEAD` when a git merge is in progress (so incoming branch commits aren't treated as new).
+/// 3. `HEAD` for normal commits.
+/// 4. `None` on an unborn branch (initial commit against the empty tree).
+pub fn resolve_staged_base(
+    repo_root: &Path,
+    explicit_base: Option<&str>,
+) -> Result<(Option<String>, String), DiffError> {
+    if let Some(base) = explicit_base {
+        let sha = resolve_git_rev(repo_root, base).ok_or_else(|| DiffError::GitFailed {
+            code: 128,
+            stderr: format!("unknown git revision '{base}'"),
+        })?;
+        return Ok((Some(sha), format!("staged ({base})")));
+    }
+    if let Some(sha) = resolve_git_rev(repo_root, "MERGE_HEAD") {
+        return Ok((Some(sha), "staged (MERGE_HEAD)".to_string()));
+    }
+    if let Some(sha) = resolve_git_rev(repo_root, "HEAD") {
+        return Ok((Some(sha), "staged (HEAD)".to_string()));
+    }
+    Ok((None, "staged".to_string()))
+}
+
+/// Compute `NewCodeMap` for the staged git index (`git diff --cached`), comparing against
+/// `base_rev` when provided or against the empty tree on an unborn `HEAD`.
+pub fn git_staged_new_code(
+    repo_root: &Path,
+    base_rev: Option<&str>,
+) -> Result<NewCodeMap, DiffError> {
+    let root = repo_root.to_string_lossy();
+    let mut args = vec![
+        "-C",
+        &root,
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--cached",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--diff-filter=AMCR",
+    ];
+    if let Some(rev) = base_rev {
+        args.push(rev);
+    }
+    args.push("--");
+
+    let out = Command::new("git").args(&args).output()?;
+    if !out.status.success() {
+        return Err(DiffError::GitFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(parse_unified_diff(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Read multiple files from the staged git index (stage 0, `:<path>`) in a single
+/// `git cat-file --batch` invocation. Untracked or non-UTF-8 files are omitted.
+pub fn git_show_staged_files(repo_root: &Path, rel_paths: &[String]) -> FxHashMap<String, String> {
+    git_show_files(repo_root, "", rel_paths)
+}
+
 /// Resolve `base_ref` to a concrete git commit SHA suitable for reading base-tree blobs.
 ///
 /// Prefers `git merge-base <base_ref> HEAD` (matching `<base_ref>...HEAD` PR diffs) and falls
@@ -403,6 +486,73 @@ diff --git a/deleted.js b/deleted.js
         assert_eq!(
             git_show_file(&shallow, &base_shallow, "a.js").as_deref(),
             Some("const x = 1;\n")
+        );
+    }
+
+    #[test]
+    fn staged_diff_and_index_blobs_handle_unborn_head_unstaged_edits_and_merge_head() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path();
+        run_git(work, &["init", "-b", "main"]);
+
+        // 1. Unborn HEAD (initial commit): resolve_staged_base returns None and diff sees staged lines.
+        std::fs::write(work.join("init.js"), "export const a = 1;\n").unwrap();
+        run_git(work, &["add", "init.js"]);
+        let (base_unborn, label_unborn) = resolve_staged_base(work, None).unwrap();
+        assert_eq!(base_unborn, None);
+        assert_eq!(label_unborn, "staged");
+        let unborn_map = git_staged_new_code(work, base_unborn.as_deref()).unwrap();
+        assert!(unborn_map.is_new_line("init.js", 1));
+        run_git(work, &["commit", "-m", "initial"]);
+
+        // 2. Normal commit: staged edit differs from unstaged working-tree edit.
+        std::fs::write(work.join("init.js"), "export const a = 1;\nexport const staged = 2;\n")
+            .unwrap();
+        run_git(work, &["add", "init.js"]);
+        // Mutate working tree WITHOUT staging!
+        std::fs::write(
+            work.join("init.js"),
+            "export const a = 1;\nexport const staged = 2;\nexport const unstaged = 3;\n",
+        )
+        .unwrap();
+
+        let (base_head, label_head) = resolve_staged_base(work, None).unwrap();
+        assert!(base_head.is_some());
+        assert_eq!(label_head, "staged (HEAD)");
+        let map = git_staged_new_code(work, base_head.as_deref()).unwrap();
+        assert!(map.is_new_line("init.js", 2));
+        assert!(!map.is_new_line("init.js", 3));
+
+        let blobs = git_show_staged_files(work, &["init.js".to_string()]);
+        assert_eq!(
+            blobs.get("init.js").map(String::as_str),
+            Some("export const a = 1;\nexport const staged = 2;\n")
+        );
+
+        // 3. Explicit --base override during --staged
+        std::fs::write(work.join("init.js"), "export const a = 1;\nexport const staged = 2;\n")
+            .unwrap();
+        run_git(work, &["commit", "-m", "second"]);
+        run_git(work, &["checkout", "-b", "incoming"]);
+        std::fs::write(work.join("incoming.js"), "export const inc = 1;\n").unwrap();
+        run_git(work, &["add", "incoming.js"]);
+        run_git(work, &["commit", "-m", "incoming commit"]);
+
+        run_git(work, &["checkout", "main"]);
+        std::fs::write(work.join("local.js"), "export const loc = 1;\n").unwrap();
+        run_git(work, &["add", "local.js"]);
+        run_git(work, &["commit", "-m", "local commit"]);
+
+        // Start a --no-commit merge so MERGE_HEAD exists.
+        run_git(work, &["merge", "--no-commit", "--no-ff", "incoming"]);
+        let (base_merge, label_merge) = resolve_staged_base(work, None).unwrap();
+        assert!(base_merge.is_some());
+        assert_eq!(label_merge, "staged (MERGE_HEAD)");
+        let merge_map = git_staged_new_code(work, base_merge.as_deref()).unwrap();
+        assert!(merge_map.contains_file("local.js"), "local branch change appears vs MERGE_HEAD");
+        assert!(
+            !merge_map.contains_file("incoming.js"),
+            "incoming commit must not be flagged as new when comparing against MERGE_HEAD"
         );
     }
 }

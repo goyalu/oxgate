@@ -2,15 +2,16 @@ use anyhow::{Context, Result};
 use globset::GlobSet;
 use ignore::WalkBuilder;
 use oxgate_core::{
-    Category, Config, CoverageSummary, Finding, GateStatus, NewCodeMap, PackageReport, ScanReport,
-    Severity, Span, SuppressionIndex, WorkspaceUnit, discover_workspaces, evaluate_gate,
-    git_new_code, git_show_files, normalize_rel_path, resolve_git_base, unit_from_dir,
+    Category, Config, CoverageSummary, Finding, GateResult, GateStatus, NewCodeMap, PackageReport,
+    ScanReport, Severity, Span, SuppressionIndex, WorkspaceUnit, discover_workspaces,
+    evaluate_gate, git_new_code, git_show_files, git_show_staged_files, git_staged_new_code,
+    normalize_rel_path, resolve_git_base, resolve_staged_base, unit_from_dir,
 };
 use oxgate_coverage::CoverageData;
 use oxgate_cpd::{CpdOptions, Token, TokenizedFile, detect_duplicates, package_duplication};
 use oxgate_js::{
     FunctionComplexityInfo, JsAnalyzerConfig, analyze_js_complexity, analyze_js_file,
-    is_formatting_only_js_change, is_js_ts_file,
+    is_formatting_only_js_change, is_js_ts_file, tokens::tokenize_for_cpd,
 };
 use oxgate_sarif::read_sarif_file;
 use oxgate_secrets::scan_secrets;
@@ -27,6 +28,7 @@ pub struct CheckOptions {
     pub repo_root: PathBuf,
     pub config_path: Option<PathBuf>,
     pub base_ref: Option<String>,
+    pub staged: bool,
     pub packages: Vec<String>,
     pub extra_lcov: Vec<PathBuf>,
     pub sarif_inputs: Vec<PathBuf>,
@@ -42,6 +44,7 @@ struct FileWorkItem {
     package: Option<String>,
     is_test: bool,
     cpd_excluded: bool,
+    secrets_only: bool,
 }
 
 struct FileScanResult {
@@ -67,22 +70,59 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         cfg.secrets.enabled = false;
     }
 
-    let discovered = discover_workspaces(&repo_root, cfg.sonar_compat);
-    let workspaces = if opts.packages.is_empty() {
-        discovered
+    let (mut new_code, resolved_base, display_base): (
+        Option<NewCodeMap>,
+        Option<String>,
+        Option<String>,
+    ) = if opts.staged {
+        let (base_sha, label) = resolve_staged_base(&repo_root, opts.base_ref.as_deref())
+            .context("failed to resolve staged git base revision")?;
+        let nc = git_staged_new_code(&repo_root, base_sha.as_deref())
+            .context("failed to compute staged git diff")?;
+        (Some(nc), base_sha, Some(label))
     } else {
-        resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
+        let nc = match &opts.base_ref {
+            Some(base) => Some(
+                git_new_code(&repo_root, base)
+                    .with_context(|| format!("failed to compute git diff against '{base}'"))?,
+            ),
+            None => None,
+        };
+        let resolved = opts.base_ref.as_deref().and_then(|base| resolve_git_base(&repo_root, base));
+        (nc, resolved, opts.base_ref.clone())
     };
 
-    let mut new_code: Option<NewCodeMap> = match &opts.base_ref {
-        Some(base) => Some(
-            git_new_code(&repo_root, base)
-                .with_context(|| format!("failed to compute git diff against '{base}'"))?,
-        ),
-        None => None,
+    // Short-circuit cleanly when --staged sees no added/modified files in the git index.
+    if opts.staged && new_code.as_ref().is_some_and(NewCodeMap::is_empty) {
+        return Ok(ScanReport {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            repo_root: repo_root.display().to_string(),
+            base_ref: display_base,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            files_analyzed: 0,
+            total_lines: 0,
+            suppressed_count: 0,
+            packages: Vec::new(),
+            findings: Vec::new(),
+            coverage: CoverageSummary::default(),
+            duplication: oxgate_core::DuplicationSummary::default(),
+            gate: GateResult { status: GateStatus::Passed, conditions: Vec::new() },
+        });
+    }
+
+    let discovered = discover_workspaces(&repo_root, cfg.sonar_compat);
+    let workspaces = if !opts.packages.is_empty() {
+        resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
+    } else if opts.staged {
+        let nc = new_code.as_ref().expect("staged always builds new_code");
+        let touched_roots: FxHashSet<String> = nc
+            .iter()
+            .filter_map(|(rel, _)| match_workspace(rel, &discovered).map(|w| w.root.clone()))
+            .collect();
+        discovered.into_iter().filter(|w| touched_roots.contains(&w.root)).collect()
+    } else {
+        discovered
     };
-    let resolved_base: Option<String> =
-        opts.base_ref.as_deref().and_then(|base| resolve_git_base(&repo_root, base));
 
     // Build compiled glob sets once.
     let mut all_exclusions = cfg.exclude.clone();
@@ -105,6 +145,50 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         normalize_cpd_identifiers: cfg.cpd.normalize_identifiers,
     };
 
+    // Discover files to analyze. In `--staged` mode, also ensure every non-excluded staged
+    // file (including newly added files, root-level scripts, or secret-bearing configs) is
+    // included and read strictly from the git index so unstaged edits never leak in.
+    let mut work_items =
+        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
+    if opts.staged
+        && let Some(ref nc) = new_code
+    {
+        let mut seen: FxHashSet<String> = work_items.iter().map(|i| i.rel_path.clone()).collect();
+        for (rel, _) in nc.iter() {
+            let matched_ws = match_workspace(rel, &workspaces);
+            if seen.contains(rel) || is_excluded_path(rel, matched_ws, &exclude_globs) {
+                continue;
+            }
+            let abs_path = repo_root.join(rel);
+            if !is_scannable_staged_path(&abs_path) {
+                continue;
+            }
+            if !opts.packages.is_empty() && matched_ws.is_none() {
+                continue;
+            }
+            let secrets_only = matched_ws.is_some_and(|w| !is_in_workspace_sources(rel, w));
+            let is_test = is_test_path(rel, matched_ws, &test_globs);
+            let cpd_excluded = is_test || cpd_exclude_globs.is_match(rel);
+            seen.insert(rel.clone());
+            work_items.push(FileWorkItem {
+                abs_path,
+                rel_path: rel.clone(),
+                package: matched_ws.map(|w| w.name.clone()),
+                is_test,
+                cpd_excluded,
+                secrets_only,
+            });
+        }
+        work_items.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    }
+
+    let staged_sources: FxHashMap<String, String> = if opts.staged {
+        let rels: Vec<String> = work_items.iter().map(|i| i.rel_path.clone()).collect();
+        git_show_staged_files(&repo_root, &rels)
+    } else {
+        FxHashMap::default()
+    };
+
     // Exclude 100% formatting-only JS/TS files from `new_code` so formatter migrations never
     // false-fail new_violations, new_coverage, or new_duplicated_lines_density. Cache base
     // sources for changed non-formatting-only JS/TS files for differential S3776 analysis.
@@ -119,13 +203,19 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         let formatting_only_files: Vec<String> = fetched_bases
             .par_iter()
             .filter_map(|(rel, base_src)| {
-                let head_src = fs::read_to_string(repo_root.join(rel)).ok()?;
+                let owned_src: String;
+                let head_src: &str = if opts.staged {
+                    staged_sources.get(rel)?.as_str()
+                } else {
+                    owned_src = fs::read_to_string(repo_root.join(rel)).ok()?;
+                    owned_src.as_str()
+                };
                 let is_test = test_globs.is_match(rel);
-                if is_formatting_only_js_change(rel, base_src, &head_src)
+                if is_formatting_only_js_change(rel, base_src, head_src)
                     && !has_newly_exposed_suppressed_findings(
                         rel,
                         base_src,
-                        &head_src,
+                        head_src,
                         is_test,
                         cfg.compat_nosonar,
                         &js_cfg,
@@ -148,28 +238,64 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         }
     }
 
-    // Discover files to analyze.
-    let work_items =
-        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
-
     // Parallel Rayon pass: parse each file once, run JS/TS rules + secrets + CPD tokenization.
     let suppressed_counter = AtomicUsize::new(0);
     let file_results: Vec<FileScanResult> = work_items
         .par_iter()
         .filter_map(|item| {
-            let source = fs::read_to_string(&item.abs_path).ok()?;
+            let source_owned: String;
+            let source: &str = if opts.staged {
+                staged_sources.get(&item.rel_path)?.as_str()
+            } else {
+                source_owned = fs::read_to_string(&item.abs_path).ok()?;
+                source_owned.as_str()
+            };
             let total_lines = source.lines().count() as u32;
-            let suppressions = SuppressionIndex::parse(&source, cfg.compat_nosonar);
+            let is_staged_target = !opts.staged
+                || new_code.as_ref().is_some_and(|nc| nc.contains_file(&item.rel_path));
+
+            // Untouched sibling files in `--staged` mode only contribute CPD tokens so
+            // copy-paste against the package is detected without reporting pre-existing
+            // issues or secrets from untouched files.
+            if opts.staged && !is_staged_target {
+                let cpd_file =
+                    if cfg.cpd.enabled && !item.cpd_excluded && is_js_ts_file(&item.abs_path) {
+                        let raw_tokens = tokenize_for_cpd(source, cfg.cpd.normalize_identifiers);
+                        if raw_tokens.is_empty() {
+                            None
+                        } else {
+                            Some(TokenizedFile {
+                                rel_path: item.rel_path.clone(),
+                                package: item.package.clone(),
+                                total_lines,
+                                tokens: raw_tokens
+                                    .into_iter()
+                                    .map(|t| Token { hash: t.hash, line: t.line })
+                                    .collect(),
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                return Some(FileScanResult {
+                    package: item.package.clone(),
+                    total_lines,
+                    findings: Vec::new(),
+                    cpd_file,
+                });
+            }
+
+            let suppressions = SuppressionIndex::parse(source, cfg.compat_nosonar);
 
             let mut findings = Vec::new();
             let mut js_complexities = Vec::new();
             let mut cpd_file = None;
 
-            if is_js_ts_file(&item.abs_path) {
+            if !item.secrets_only && is_js_ts_file(&item.abs_path) {
                 let js_out = analyze_js_file(
                     &item.rel_path,
                     item.package.as_deref(),
-                    &source,
+                    source,
                     item.is_test,
                     &js_cfg,
                 );
@@ -193,7 +319,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                 findings.extend(scan_secrets(
                     &item.rel_path,
                     item.package.as_deref(),
-                    &source,
+                    source,
                     item.is_test,
                     cfg.secrets.skip_test_fixtures,
                 ));
@@ -256,6 +382,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
     let mut files_by_pkg: FxHashMap<String, (usize, u64)> = FxHashMap::default();
     let mut total_lines: u64 = 0;
 
+    let files_analyzed = file_results.len();
     for r in file_results {
         total_lines += u64::from(r.total_lines);
         if let Some(ref pkg) = r.package {
@@ -331,13 +458,17 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         oxgate_core::DuplicationSummary::default()
     };
 
-    // Coverage ingestion (auto-discovered workspace LCOV + explicit `--lcov`).
+    // Coverage ingestion (auto-discovered workspace LCOV unless --staged, plus explicit `--lcov`).
+    // Skipping auto-discovered LCOV in --staged prevents stale local coverage files from
+    // false-failing pre-commit hooks when tests haven't been re-run yet.
     let mut coverage_data = CoverageData::default();
-    for w in &workspaces {
-        for rel_lcov in &w.lcov_paths {
-            let p = repo_root.join(rel_lcov);
-            if p.is_file() {
-                let _ = coverage_data.ingest_lcov_file(&p, &repo_root, &w.root);
+    if !opts.staged {
+        for w in &workspaces {
+            for rel_lcov in &w.lcov_paths {
+                let p = repo_root.join(rel_lcov);
+                if p.is_file() {
+                    let _ = coverage_data.ingest_lcov_file(&p, &repo_root, &w.root);
+                }
             }
         }
     }
@@ -455,13 +586,12 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         gate.status = GateStatus::Failed;
     }
 
-    let files_analyzed = work_items.len();
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     Ok(ScanReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         repo_root: repo_root.display().to_string(),
-        base_ref: opts.base_ref.clone(),
+        base_ref: display_base,
         elapsed_ms,
         files_analyzed,
         total_lines,
@@ -578,12 +708,80 @@ fn collect_files(
                     package: Some(w.name.clone()),
                     is_test,
                     cpd_excluded,
+                    secrets_only: false,
                 });
             }
         }
     }
 
     items
+}
+
+fn is_scannable_staged_path(path: &Path) -> bool {
+    if is_js_ts_file(path) {
+        return true;
+    }
+    if matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("json" | "jsonc" | "yaml" | "yml" | "toml" | "sh" | "env" | "pem")
+    ) {
+        return true;
+    }
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+        name == ".env"
+            || name.starts_with(".env.")
+            || name == ".dev.vars"
+            || name.starts_with(".dev.vars.")
+            || name == ".npmrc"
+    })
+}
+
+fn workspace_sub_path<'a>(rel_path: &'a str, w: &WorkspaceUnit) -> Option<&'a str> {
+    if w.root.is_empty() {
+        Some(rel_path)
+    } else {
+        rel_path.strip_prefix(&w.root).and_then(|rest| rest.strip_prefix('/'))
+    }
+}
+
+fn is_excluded_path(
+    rel_path: &str,
+    matched_ws: Option<&WorkspaceUnit>,
+    exclude_globs: &GlobSet,
+) -> bool {
+    exclude_globs.is_match(rel_path)
+        || matched_ws
+            .and_then(|w| workspace_sub_path(rel_path, w))
+            .is_some_and(|sub| exclude_globs.is_match(sub))
+}
+
+fn is_test_path(rel_path: &str, matched_ws: Option<&WorkspaceUnit>, test_globs: &GlobSet) -> bool {
+    if test_globs.is_match(rel_path) {
+        return true;
+    }
+    let Some(w) = matched_ws else {
+        return false;
+    };
+    let Some(sub) = workspace_sub_path(rel_path, w) else {
+        return false;
+    };
+    if test_globs.is_match(sub) {
+        return true;
+    }
+    w.tests.iter().any(|t| {
+        let clean = t.trim_end_matches('/');
+        !clean.is_empty() && (sub == clean || sub.starts_with(&format!("{clean}/")))
+    })
+}
+
+fn is_in_workspace_sources(rel_path: &str, w: &WorkspaceUnit) -> bool {
+    let Some(sub) = workspace_sub_path(rel_path, w) else {
+        return false;
+    };
+    w.sources.iter().any(|src| {
+        let s = src.trim_end_matches('/');
+        s.is_empty() || s == "." || sub == s || sub.starts_with(&format!("{s}/"))
+    })
 }
 
 /// Return `true` when wrapping or moving a suppression comment in `head_src` exposed at least one

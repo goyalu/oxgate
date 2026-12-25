@@ -901,3 +901,249 @@ export class Processor {
     assert!(new_cc.iter().any(|f| f["message"].as_str().unwrap().contains("'<anonymous>'")));
     assert!(new_cc.iter().any(|f| f["message"].as_str().unwrap().contains("'beta'")));
 }
+
+fn run_oxgate_staged_json(root: &Path, extra_args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let bin = env!("CARGO_BIN_EXE_oxgate");
+    let mut args = vec!["check", root.to_str().unwrap(), "--staged", "--format", "json"];
+    args.extend_from_slice(extra_args);
+    let out = Command::new(bin).args(&args).output().expect("run oxgate --staged");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), report)
+}
+
+#[test]
+fn staged_mode_reads_index_blobs_ignores_unstaged_edits_and_stale_lcov_and_auto_scopes() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::write(
+        root.join("package.json"),
+        r#"{ "name": "staged-mono", "private": true, "workspaces": ["packages/*"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("oxgate.toml"),
+        "[gate]\nmin_new_lines_for_coverage = 1\nmin_new_lines_for_duplication = 10\n",
+    )
+    .unwrap();
+
+    // pkg-a: clean package with a stale 0% LCOV file on disk
+    let pkg_a = root.join("packages/pkg-a");
+    fs::create_dir_all(pkg_a.join("src")).unwrap();
+    fs::create_dir_all(pkg_a.join("coverage")).unwrap();
+    fs::write(pkg_a.join("package.json"), r#"{ "name": "pkg-a", "version": "1.0.0" }"#).unwrap();
+    fs::write(pkg_a.join("sonar-project.properties"), "sonar.sources=src/\n").unwrap();
+    fs::write(
+        pkg_a.join("src/existing.js"),
+        r"export function computeTotal(items, taxRate, discount, shippingRate) {
+    let subtotal = 0;
+    let taxableSubtotal = 0;
+    let totalWeight = 0;
+    for (const item of items) {
+        if (item.active && item.price > 0) {
+            const lineTotal = item.price * item.quantity;
+            subtotal += lineTotal;
+            if (!item.taxExempt) {
+                taxableSubtotal += lineTotal;
+            }
+            if (item.weightGrams > 0) {
+                totalWeight += item.weightGrams * item.quantity;
+            }
+        }
+    }
+    const discounted = Math.max(0, subtotal - discount);
+    const taxableDiscounted = Math.max(0, taxableSubtotal - discount);
+    const tax = Math.round(taxableDiscounted * taxRate * 100) / 100;
+    const shipping = Math.round(totalWeight * shippingRate * 100) / 100;
+    return { subtotal, discounted, tax, shipping, total: discounted + tax + shipping };
+}
+",
+    )
+    .unwrap();
+    // Stale LCOV covering 0% of everything — must NOT fail --staged!
+    fs::write(pkg_a.join("coverage/lcov.info"), "SF:src/clean.js\nDA:1,0\nDA:2,0\nend_of_record\n")
+        .unwrap();
+
+    // pkg-b: untouched package with a legacy secret-like bug — must NOT be scanned when only pkg-a is staged
+    let pkg_b = root.join("packages/pkg-b");
+    fs::create_dir_all(pkg_b.join("src")).unwrap();
+    fs::write(pkg_b.join("package.json"), r#"{ "name": "pkg-b", "version": "1.0.0" }"#).unwrap();
+    fs::write(pkg_b.join("sonar-project.properties"), "sonar.sources=src/\n").unwrap();
+    fs::write(
+        pkg_b.join("src/legacy.js"),
+        "export function legacy() { return Promise.reject('legacy'); }\n",
+    )
+    .unwrap();
+
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // 1. Nothing staged -> instant pass (0 files analyzed)
+    let (code0, rep0) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code0, Some(0));
+    assert_eq!(rep0["gate"]["status"], "passed");
+    assert_eq!(rep0["files_analyzed"], 0);
+
+    // 2. Stage clean code in pkg-a, then write an UNSTAGED bug + secret to the working tree.
+    //    `--staged` MUST read the staged index blob and ignore both the unstaged edits and stale LCOV!
+    fs::write(
+        pkg_a.join("src/clean.js"),
+        "export function greet(name) {\n    return `hello ${name}`;\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "packages/pkg-a/src/clean.js"]);
+    // Dirty working tree (NOT staged):
+    fs::write(
+        pkg_a.join("src/clean.js"),
+        "const leaked = 'AKIAIOSFODNN7EXAMPLE';\nexport function bad() { return Promise.reject('boom'); }\n",
+    )
+    .unwrap();
+    // Also put an unstaged WIP secret in untouched sibling existing.js:
+    let orig_existing = fs::read_to_string(pkg_a.join("src/existing.js")).unwrap();
+    fs::write(
+        pkg_a.join("src/existing.js"),
+        format!("const wip = 'AKIAIOSFODNN7EXAMPLE';\n{orig_existing}"),
+    )
+    .unwrap();
+
+    let (code1, rep1) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code1, Some(0), "staged clean file must pass despite dirty worktree: {rep1}");
+    assert_eq!(rep1["gate"]["status"], "passed");
+    assert_eq!(rep1["base_ref"], "staged (HEAD)");
+    assert_eq!(rep1["packages"].as_array().unwrap().len(), 1, "should auto-scope to pkg-a only");
+    assert_eq!(rep1["packages"][0]["name"], "pkg-a");
+    assert_eq!(rep1["coverage"]["new_lines_total"], 0, "stale disk lcov must be skipped");
+
+    // Restore existing.js on disk
+    fs::write(pkg_a.join("src/existing.js"), &orig_existing).unwrap();
+
+    // 3. Stage a real bug in pkg-a, then clean up working tree WITHOUT re-staging -> MUST STILL FAIL!
+    fs::write(
+        pkg_a.join("src/clean.js"),
+        "export function bad() {\n    return Promise.reject('not-an-error');\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "packages/pkg-a/src/clean.js"]);
+    fs::write(pkg_a.join("src/clean.js"), "export function ok() { return 1; }\n").unwrap();
+
+    let (code2, rep2) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code2, Some(1), "staged bug must fail even after working tree fix: {rep2}");
+    assert_eq!(rep2["gate"]["status"], "failed");
+    assert!(
+        rep2["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "js/prefer-error-rejection" && f["is_new"] == true)
+    );
+
+    // Unstage pkg-a/src/clean.js
+    git(root, &["reset", "HEAD", "--", "packages/pkg-a/src/clean.js"]);
+    let _ = fs::remove_file(pkg_a.join("src/clean.js"));
+
+    // 4. Root-level script outside packages/* with a staged secret & bug MUST be caught!
+    fs::create_dir_all(root.join("tools")).unwrap();
+    let fake_aws = ["AKIA", "Z9X8C7V6B5N4M3K2"].concat();
+    fs::write(
+        root.join("tools/release.mjs"),
+        format!(
+            "const key = '{fake_aws}';\nexport function run() {{ return Promise.reject('x'); }}\n"
+        ),
+    )
+    .unwrap();
+    git(root, &["add", "tools/release.mjs"]);
+    let (code3, rep3) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code3, Some(1), "root-level staged script secret+bug must fail: {rep3}");
+    let rules3: Vec<&str> = rep3["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["rule_id"].as_str().unwrap())
+        .collect();
+    assert!(rules3.contains(&"secrets/aws-access-key"), "got {rules3:?}");
+    assert!(rules3.contains(&"js/prefer-error-rejection"), "got {rules3:?}");
+
+    git(root, &["reset", "HEAD", "--", "tools/release.mjs"]);
+    let _ = fs::remove_file(root.join("tools/release.mjs"));
+
+    // 5. Staged copy-paste duplication against untouched sibling existing.js MUST be caught!
+    let dup_code = orig_existing.replace("computeTotal", "computeClone");
+    fs::write(pkg_a.join("src/dup.js"), format!("{dup_code}\n{dup_code}\n")).unwrap();
+    git(root, &["add", "packages/pkg-a/src/dup.js"]);
+    let (code4, rep4) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code4, Some(1), "staged copy-paste duplication must fail: {rep4}");
+    assert!(
+        rep4["gate"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["metric"] == "new_duplicated_lines_density" && c["passed"] == false),
+        "expected new_duplicated_lines_density failure: {rep4}"
+    );
+}
+
+#[test]
+fn staged_mode_handles_differential_s3776_and_formatting_only_edits() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let legacy_complex = r"export function complexFn(a, b, c, d, e) {
+    let n = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    n += 2;
+                }
+            }
+        }
+    }
+    return n;
+}
+";
+    fs::write(root.join("src/legacy.js"), legacy_complex).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // 1. Formatting-only staged edit on legacy complex file -> MUST PASS
+    let reformatted = legacy_complex.replace("    ", "  ");
+    fs::write(root.join("src/legacy.js"), reformatted).unwrap();
+    git(root, &["add", "src/legacy.js"]);
+    let (code_fmt, rep_fmt) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code_fmt, Some(0), "formatting-only staged edit must pass: {rep_fmt}");
+
+    // 2. Increasing complexity of legacy complex function -> MUST FAIL
+    let worsened =
+        legacy_complex.replace("return n;", "if (a && b && c) { n += 3; }\n    return n;");
+    fs::write(root.join("src/legacy.js"), worsened).unwrap();
+    git(root, &["add", "src/legacy.js"]);
+    let (code_bad, rep_bad) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(code_bad, Some(1), "worsened staged S3776 complexity must fail: {rep_bad}");
+    assert!(
+        rep_bad["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "js/cognitive-complexity" && f["is_new"] == true)
+    );
+}
