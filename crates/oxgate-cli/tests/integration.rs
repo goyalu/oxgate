@@ -1309,4 +1309,31 @@ fn staged_mode_is_hermetic_against_deleted_siblings_unstaged_config_and_sarif_su
         "unstaged suppression comment must not hide SARIF finding in --staged mode: {rep_sarif}"
     );
     assert_eq!(rep_sarif["suppressed_count"], 0);
+
+    git(root, &["reset", "HEAD", "--", "packages/pkg-a/src/sarif-target.js"]);
+    let _ = fs::remove_file(pkg_a.join("src/sarif-target.js"));
+
+    // 5. Nested package.json inside a `packages/*` workspace must stay owned by parent `pkg-a`
+    //    so parent sonar.sources and sibling CPD still apply.
+    let nested_dir = pkg_a.join("src/nested-fixture");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(nested_dir.join("package.json"), r#"{ "name": "nested-fixture" }"#).unwrap();
+    fs::write(nested_dir.join("copy.js"), format!("{dup_code}\n{dup_code}\n")).unwrap();
+    git(
+        root,
+        &[
+            "add",
+            "packages/pkg-a/src/nested-fixture/package.json",
+            "packages/pkg-a/src/nested-fixture/copy.js",
+        ],
+    );
+    let (code_nested, rep_nested) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(
+        code_nested,
+        Some(1),
+        "nested fixture copy under pkg-a must be classified under pkg-a and fail CPD: {rep_nested}"
+    );
+    let pkgs_nested = rep_nested["packages"].as_array().unwrap();
+    assert_eq!(pkgs_nested.len(), 1);
+    assert_eq!(pkgs_nested[0]["name"], "pkg-a");
 }

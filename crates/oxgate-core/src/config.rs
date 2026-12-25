@@ -1,5 +1,5 @@
 use crate::model::{normalize_rel_path, rel_path_from};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -588,7 +588,7 @@ pub fn discover_workspace_roots_from_index(
         let trimmed = raw.trim();
         if let Some(neg) = trimmed.strip_prefix('!') {
             let clean = normalize_rel_path(neg).trim_end_matches('/').to_string();
-            if let Ok(g) = Glob::new(&clean) {
+            if let Ok(g) = GlobBuilder::new(&clean).literal_separator(true).build() {
                 exclude_globs.push(g.compile_matcher());
             }
             continue;
@@ -599,7 +599,7 @@ pub fn discover_workspace_roots_from_index(
         }
         if !clean.contains(['*', '?', '[']) {
             direct_dirs.insert(clean);
-        } else if let Ok(g) = Glob::new(&clean) {
+        } else if let Ok(g) = GlobBuilder::new(&clean).literal_separator(true).build() {
             include_globs.push(g.compile_matcher());
         }
     }
@@ -782,5 +782,22 @@ sonar.javascript.lcov.reportPaths=./coverage/lcov.info
         );
         assert_eq!(props.exclusions, vec!["vendor/**", "dist/**"]);
         assert_eq!(props.lcov_report_paths, vec!["coverage/lcov.info"]);
+    }
+
+    #[test]
+    fn index_workspace_discovery_does_not_treat_nested_fixture_manifests_as_workspaces() {
+        let indexed = vec![
+            "package.json".to_string(),
+            "packages/a/package.json".to_string(),
+            "packages/a/src/index.js".to_string(),
+            "packages/a/fixtures/example/package.json".to_string(),
+            "packages/a/fixtures/example/index.js".to_string(),
+        ];
+        let roots = discover_workspace_roots_from_index(
+            &indexed,
+            Some(r#"{"workspaces": ["packages/*"]}"#),
+            None,
+        );
+        assert_eq!(roots, vec!["packages/a"]);
     }
 }
