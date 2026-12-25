@@ -84,6 +84,27 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
     let resolved_base: Option<String> =
         opts.base_ref.as_deref().and_then(|base| resolve_git_base(&repo_root, base));
 
+    // Build compiled glob sets once.
+    let mut all_exclusions = cfg.exclude.clone();
+    let mut all_cov_exclusions = cfg.coverage_exclusions.clone();
+    let mut all_cpd_exclusions = cfg.cpd_exclusions.clone();
+    for w in &workspaces {
+        all_exclusions.extend(w.exclusions.iter().cloned());
+        all_cov_exclusions.extend(w.coverage_exclusions.iter().cloned());
+        all_cpd_exclusions.extend(w.cpd_exclusions.iter().cloned());
+    }
+    let exclude_globs = Config::build_globset(&all_exclusions)?;
+    let test_globs = Config::build_globset(&cfg.test_patterns)?;
+    let cov_exclude_globs = Config::build_globset(&all_cov_exclusions)?;
+    let cpd_exclude_globs = Config::build_globset(&all_cpd_exclusions)?;
+
+    let js_cfg = JsAnalyzerConfig {
+        max_cognitive_complexity: cfg.rules.max_cognitive_complexity,
+        rule_overrides: cfg.rules.overrides.clone(),
+        emit_cpd_tokens: cfg.cpd.enabled,
+        normalize_cpd_identifiers: cfg.cpd.normalize_identifiers,
+    };
+
     // Exclude 100% formatting-only JS/TS files from `new_code` so formatter migrations never
     // false-fail new_violations, new_coverage, or new_duplicated_lines_density. Cache base
     // sources for changed non-formatting-only JS/TS files for differential S3776 analysis.
@@ -99,7 +120,17 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
             .par_iter()
             .filter_map(|(rel, base_src)| {
                 let head_src = fs::read_to_string(repo_root.join(rel)).ok()?;
-                if is_formatting_only_js_change(rel, base_src, &head_src) {
+                let is_test = test_globs.is_match(rel);
+                if is_formatting_only_js_change(rel, base_src, &head_src)
+                    && !has_newly_exposed_suppressed_findings(
+                        rel,
+                        base_src,
+                        &head_src,
+                        is_test,
+                        cfg.compat_nosonar,
+                        &js_cfg,
+                    )
+                {
                     Some(rel.clone())
                 } else {
                     None
@@ -117,30 +148,9 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         }
     }
 
-    // Build compiled glob sets once.
-    let mut all_exclusions = cfg.exclude.clone();
-    let mut all_cov_exclusions = cfg.coverage_exclusions.clone();
-    let mut all_cpd_exclusions = cfg.cpd_exclusions.clone();
-    for w in &workspaces {
-        all_exclusions.extend(w.exclusions.iter().cloned());
-        all_cov_exclusions.extend(w.coverage_exclusions.iter().cloned());
-        all_cpd_exclusions.extend(w.cpd_exclusions.iter().cloned());
-    }
-    let exclude_globs = Config::build_globset(&all_exclusions)?;
-    let test_globs = Config::build_globset(&cfg.test_patterns)?;
-    let cov_exclude_globs = Config::build_globset(&all_cov_exclusions)?;
-    let cpd_exclude_globs = Config::build_globset(&all_cpd_exclusions)?;
-
     // Discover files to analyze.
     let work_items =
         collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
-
-    let js_cfg = JsAnalyzerConfig {
-        max_cognitive_complexity: cfg.rules.max_cognitive_complexity,
-        rule_overrides: cfg.rules.overrides.clone(),
-        emit_cpd_tokens: cfg.cpd.enabled,
-        normalize_cpd_identifiers: cfg.cpd.normalize_identifiers,
-    };
 
     // Parallel Rayon pass: parse each file once, run JS/TS rules + secrets + CPD tokenization.
     let suppressed_counter = AtomicUsize::new(0);
@@ -574,6 +584,38 @@ fn collect_files(
     }
 
     items
+}
+
+/// Return `true` when wrapping or moving a suppression comment in `head_src` exposed at least one
+/// native finding that was suppressed in `base_src`.
+fn has_newly_exposed_suppressed_findings(
+    rel_path: &str,
+    base_src: &str,
+    head_src: &str,
+    is_test: bool,
+    compat_nosonar: bool,
+    js_cfg: &JsAnalyzerConfig,
+) -> bool {
+    let base_sup = SuppressionIndex::parse(base_src, compat_nosonar);
+    if base_sup.is_empty() {
+        return false;
+    }
+    let head_sup = SuppressionIndex::parse(head_src, compat_nosonar);
+    let mut check_cfg = js_cfg.clone();
+    check_cfg.emit_cpd_tokens = false;
+    let count_unsuppressed = |src: &str, sup: &SuppressionIndex| -> FxHashMap<String, usize> {
+        let out = analyze_js_file(rel_path, None, src, is_test, &check_cfg);
+        let mut counts: FxHashMap<String, usize> = FxHashMap::default();
+        for f in out.findings {
+            if !sup.is_suppressed(f.span.start_line, &f.rule_id, f.sonar_id.as_deref()) {
+                *counts.entry(f.rule_id).or_insert(0) += 1;
+            }
+        }
+        counts
+    };
+    let base_counts = count_unsuppressed(base_src, &base_sup);
+    let head_counts = count_unsuppressed(head_src, &head_sup);
+    head_counts.iter().any(|(rule, &head_n)| head_n > base_counts.get(rule).copied().unwrap_or(0))
 }
 
 fn fn_touches_new_code(fc: &FunctionComplexityInfo, rel_path: &str, nc: &NewCodeMap) -> bool {

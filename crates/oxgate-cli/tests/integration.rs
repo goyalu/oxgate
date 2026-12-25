@@ -674,6 +674,30 @@ fn removing_suppression_comment_is_not_treated_as_formatting_only() {
         findings.iter().any(|f| f["rule_id"] == "js/array-sort-compare" && f["is_new"] == true),
         "newly exposed S2871 finding must be marked is_new: {findings:?}"
     );
+
+    // Wrapping the call across lines so the inline suppression no longer covers the start line
+    // must ALSO expose the finding and fail the gate.
+    git(root, &["checkout", "-b", "feat/wrap-breaks-suppression", "main"]);
+    fs::write(
+        root.join("src/sort.js"),
+        "export function sortItems(arr) {\n    return arr.sort(\n    ); // oxgate-ignore S2871\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "src/sort.js"]);
+    git(root, &["commit", "-m", "wrap sort call away from inline suppression"]);
+
+    let (code2, report2) = run_oxgate_json(root, "main");
+    assert_eq!(
+        code2,
+        Some(1),
+        "wrapping call off its inline suppression must fail gate: {report2}"
+    );
+    assert_eq!(report2["gate"]["status"], "failed");
+    let findings2 = report2["findings"].as_array().unwrap();
+    assert!(
+        findings2.iter().any(|f| f["rule_id"] == "js/array-sort-compare" && f["is_new"] == true),
+        "exposed S2871 finding must be marked is_new: {findings2:?}"
+    );
 }
 
 #[test]

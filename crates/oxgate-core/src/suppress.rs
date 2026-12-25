@@ -75,6 +75,10 @@ impl SuppressionIndex {
         self.line_level.entry(line).and_modify(|e| e.merge(filter.clone())).or_insert(filter);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.file_level.is_none() && self.line_level.is_empty()
+    }
+
     pub fn is_suppressed(&self, line: u32, rule_id: &str, sonar_id: Option<&str>) -> bool {
         if let Some(ref f) = self.file_level
             && f.matches(rule_id, sonar_id)
