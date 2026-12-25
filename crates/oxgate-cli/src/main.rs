@@ -57,7 +57,7 @@ enum Commands {
 
         /// Check staged git index changes instead of committed history (for pre-commit hooks).
         /// Diffs staged blobs against MERGE_HEAD during a merge, HEAD otherwise, or an explicit --base ref.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "run_oxlint")]
         staged: bool,
 
         /// Path to oxgate.toml configuration file.

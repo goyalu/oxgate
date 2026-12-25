@@ -1147,3 +1147,166 @@ fn staged_mode_handles_differential_s3776_and_formatting_only_edits() {
             .any(|f| f["rule_id"] == "js/cognitive-complexity" && f["is_new"] == true)
     );
 }
+
+#[test]
+fn staged_mode_is_hermetic_against_deleted_siblings_unstaged_config_and_sarif_suppressions() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::write(
+        root.join("package.json"),
+        r#"{ "name": "hermetic-mono", "private": true, "workspaces": ["packages/*"] }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("oxgate.toml"),
+        "[gate]\nmin_new_lines_for_coverage = 1\nmin_new_lines_for_duplication = 10\n",
+    )
+    .unwrap();
+
+    let pkg_a = root.join("packages/pkg-a");
+    fs::create_dir_all(pkg_a.join("src")).unwrap();
+    fs::write(pkg_a.join("package.json"), r#"{ "name": "pkg-a", "version": "1.0.0" }"#).unwrap();
+    fs::write(pkg_a.join("sonar-project.properties"), "sonar.sources=src/\n").unwrap();
+    let existing_src = r"export function computeTotal(items, taxRate, discount, shippingRate) {
+    let subtotal = 0;
+    let taxableSubtotal = 0;
+    let totalWeight = 0;
+    for (const item of items) {
+        if (item.active && item.price > 0) {
+            const lineTotal = item.price * item.quantity;
+            subtotal += lineTotal;
+            if (!item.taxExempt) {
+                taxableSubtotal += lineTotal;
+            }
+            if (item.weightGrams > 0) {
+                totalWeight += item.weightGrams * item.quantity;
+            }
+        }
+    }
+    const discounted = Math.max(0, subtotal - discount);
+    const taxableDiscounted = Math.max(0, taxableSubtotal - discount);
+    const tax = Math.round(taxableDiscounted * taxRate * 100) / 100;
+    const shipping = Math.round(totalWeight * shippingRate * 100) / 100;
+    return { subtotal, discounted, tax, shipping, total: discounted + tax + shipping };
+}
+";
+    fs::write(pkg_a.join("src/existing.js"), existing_src).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // 1. Stage a duplicate of existing.js, then delete existing.js ONLY in the working tree.
+    //    Because existing.js is still in the git index, --staged MUST still detect the clone!
+    let dup_code = existing_src.replace("computeTotal", "computeClone");
+    fs::write(pkg_a.join("src/dup.js"), format!("{dup_code}\n{dup_code}\n")).unwrap();
+    git(root, &["add", "packages/pkg-a/src/dup.js"]);
+    fs::remove_file(pkg_a.join("src/existing.js")).unwrap();
+
+    let (code_dup, rep_dup) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(
+        code_dup,
+        Some(1),
+        "deleted working-tree sibling must not hide staged CPD: {rep_dup}"
+    );
+    assert!(
+        rep_dup["gate"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["metric"] == "new_duplicated_lines_density" && c["passed"] == false)
+    );
+    git(root, &["reset", "HEAD", "--", "packages/pkg-a/src/dup.js"]);
+    let _ = fs::remove_file(pkg_a.join("src/dup.js"));
+    fs::write(pkg_a.join("src/existing.js"), existing_src).unwrap();
+
+    // 2. Stage a violating file in src/, then make unstaged edits to sonar-project.properties
+    //    (changing sonar.sources=lib/) AND oxgate.toml (disabling the gate).
+    //    --staged MUST read config & sonar.sources from the git index and STILL catch the violation!
+    fs::write(
+        pkg_a.join("src/bad.js"),
+        "export function fail() {\n    return Promise.reject('not-an-error');\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "packages/pkg-a/src/bad.js"]);
+    fs::write(pkg_a.join("sonar-project.properties"), "sonar.sources=lib/\n").unwrap();
+    fs::write(root.join("oxgate.toml"), "[gate]\nmax_new_violations = 999\n").unwrap();
+
+    let (code_cfg, rep_cfg) = run_oxgate_staged_json(root, &[]);
+    assert_eq!(
+        code_cfg,
+        Some(1),
+        "unstaged sonar/oxgate config edits must not bypass --staged: {rep_cfg}"
+    );
+    assert!(
+        rep_cfg["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule_id"] == "js/prefer-error-rejection" && f["is_new"] == true)
+    );
+
+    // Restore config files on disk.
+    fs::write(pkg_a.join("sonar-project.properties"), "sonar.sources=src/\n").unwrap();
+    fs::write(
+        root.join("oxgate.toml"),
+        "[gate]\nmin_new_lines_for_coverage = 1\nmin_new_lines_for_duplication = 10\n",
+    )
+    .unwrap();
+    git(root, &["reset", "HEAD", "--", "packages/pkg-a/src/bad.js"]);
+    let _ = fs::remove_file(pkg_a.join("src/bad.js"));
+
+    // 3. --staged + --run-oxlint must be rejected explicitly.
+    let bin = env!("CARGO_BIN_EXE_oxgate");
+    let conflict = Command::new(bin)
+        .args(["check", root.to_str().unwrap(), "--staged", "--run-oxlint"])
+        .output()
+        .expect("run oxgate");
+    assert!(!conflict.status.success(), "--staged --run-oxlint must fail");
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("--run-oxlint"), "unexpected stderr: {stderr}");
+
+    // 4. --staged + --import-sarif must resolve suppressions from the git index, not working tree.
+    fs::write(
+        pkg_a.join("src/sarif-target.js"),
+        "export function log() {\n    console.log(1);\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "packages/pkg-a/src/sarif-target.js"]);
+    // Add an UNSTAGED suppression comment in the working tree only!
+    fs::write(
+        pkg_a.join("src/sarif-target.js"),
+        "export function log() {\n    console.log(1); // oxgate-ignore eslint/no-console\n}\n",
+    )
+    .unwrap();
+    let sarif_file = root.join("external.sarif");
+    fs::write(
+        &sarif_file,
+        r#"{
+          "version": "2.1.0",
+          "runs": [{
+            "tool": { "driver": { "name": "ext" } },
+            "results": [{
+              "ruleId": "eslint/no-console",
+              "level": "warning",
+              "message": { "text": "Unexpected console." },
+              "locations": [{
+                "physicalLocation": {
+                  "artifactLocation": { "uri": "packages/pkg-a/src/sarif-target.js" },
+                  "region": { "startLine": 2, "startColumn": 5 }
+                }
+              }]
+            }]
+          }]
+        }"#,
+    )
+    .unwrap();
+    let (code_sarif, rep_sarif) =
+        run_oxgate_staged_json(root, &["--import-sarif", sarif_file.to_str().unwrap()]);
+    assert_eq!(
+        code_sarif,
+        Some(1),
+        "unstaged suppression comment must not hide SARIF finding in --staged mode: {rep_sarif}"
+    );
+    assert_eq!(rep_sarif["suppressed_count"], 0);
+}

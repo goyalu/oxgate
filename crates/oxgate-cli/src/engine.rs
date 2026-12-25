@@ -3,9 +3,10 @@ use globset::GlobSet;
 use ignore::WalkBuilder;
 use oxgate_core::{
     Category, Config, CoverageSummary, Finding, GateResult, GateStatus, NewCodeMap, PackageReport,
-    ScanReport, Severity, Span, SuppressionIndex, WorkspaceUnit, discover_workspaces,
-    evaluate_gate, git_new_code, git_show_files, git_show_staged_files, git_staged_new_code,
-    normalize_rel_path, resolve_git_base, resolve_staged_base, unit_from_dir,
+    ScanReport, Severity, Span, SuppressionIndex, WorkspaceUnit,
+    discover_workspace_roots_from_index, discover_workspaces, evaluate_gate, git_list_staged_files,
+    git_new_code, git_show_files, git_show_staged_files, git_staged_new_code, normalize_rel_path,
+    resolve_git_base, resolve_staged_base, unit_from_dir, unit_from_index,
 };
 use oxgate_coverage::CoverageData;
 use oxgate_cpd::{CpdOptions, Token, TokenizedFile, detect_duplicates, package_duplication};
@@ -57,18 +58,12 @@ struct FileScanResult {
 /// Execute the full parallel `oxgate` scan and Quality Gate evaluation.
 pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
     let start = Instant::now();
+    if opts.staged && opts.run_oxlint {
+        anyhow::bail!(
+            "--staged cannot be combined with --run-oxlint because oxlint inspects working-tree files rather than the git index"
+        );
+    }
     let repo_root = fs::canonicalize(&opts.repo_root).unwrap_or_else(|_| opts.repo_root.clone());
-
-    let mut cfg = Config::load_or_default(&repo_root, opts.config_path.as_deref())?;
-    if opts.disable_sonar_compat {
-        cfg.sonar_compat = false;
-    }
-    if opts.disable_cpd {
-        cfg.cpd.enabled = false;
-    }
-    if opts.disable_secrets {
-        cfg.secrets.enabled = false;
-    }
 
     let (mut new_code, resolved_base, display_base): (
         Option<NewCodeMap>,
@@ -110,18 +105,94 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         });
     }
 
-    let discovered = discover_workspaces(&repo_root, cfg.sonar_compat);
-    let workspaces = if !opts.packages.is_empty() {
-        resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
-    } else if opts.staged {
-        let nc = new_code.as_ref().expect("staged always builds new_code");
-        let touched_roots: FxHashSet<String> = nc
-            .iter()
-            .filter_map(|(rel, _)| match_workspace(rel, &discovered).map(|w| w.root.clone()))
-            .collect();
-        discovered.into_iter().filter(|w| touched_roots.contains(&w.root)).collect()
+    // In `--staged` mode, enumerate paths and read repo/workspace configuration strictly from the
+    // git index so unstaged edits to `oxgate.toml`, `package.json`, `sonar-project.properties`,
+    // or working-tree file deletions never skew the staged check.
+    let indexed_paths: Vec<String> = if opts.staged {
+        git_list_staged_files(&repo_root).context("failed to list staged git index files")?
     } else {
-        discovered
+        Vec::new()
+    };
+
+    let root_index_blobs: FxHashMap<String, String> = if opts.staged {
+        let mut root_files = Vec::new();
+        for name in ["oxgate.toml", "package.json", "pnpm-workspace.yaml"] {
+            if indexed_paths.binary_search_by(|p| p.as_str().cmp(name)).is_ok() {
+                root_files.push(name.to_string());
+            }
+        }
+        git_show_staged_files(&repo_root, &root_files)
+    } else {
+        FxHashMap::default()
+    };
+
+    let mut cfg = if opts.staged && opts.config_path.is_none() {
+        match root_index_blobs.get("oxgate.toml") {
+            Some(content) => Config::parse_str(content, repo_root.join("oxgate.toml"))?,
+            None => Config::default(),
+        }
+    } else {
+        Config::load_or_default(&repo_root, opts.config_path.as_deref())?
+    };
+    if opts.disable_sonar_compat {
+        cfg.sonar_compat = false;
+    }
+    if opts.disable_cpd {
+        cfg.cpd.enabled = false;
+    }
+    if opts.disable_secrets {
+        cfg.secrets.enabled = false;
+    }
+
+    let workspaces = if opts.staged {
+        let nc = new_code.as_ref().expect("staged always builds new_code");
+        let all_roots = discover_workspace_roots_from_index(
+            &indexed_paths,
+            root_index_blobs.get("package.json").map(String::as_str),
+            root_index_blobs.get("pnpm-workspace.yaml").map(String::as_str),
+        );
+        let candidate_roots: Vec<String> = if opts.packages.is_empty() {
+            let touched: FxHashSet<String> = nc
+                .iter()
+                .filter_map(|(rel, _)| match_root_prefix(rel, &all_roots).map(ToString::to_string))
+                .collect();
+            all_roots.into_iter().filter(|r| touched.contains(r.as_str())).collect()
+        } else {
+            all_roots
+        };
+        let mut manifest_paths = Vec::new();
+        for r in &candidate_roots {
+            for name in ["package.json", "sonar-project.properties"] {
+                let p = if r.is_empty() { name.to_string() } else { format!("{r}/{name}") };
+                if indexed_paths.binary_search(&p).is_ok() {
+                    manifest_paths.push(p);
+                }
+            }
+        }
+        let ws_blobs = git_show_staged_files(&repo_root, &manifest_paths);
+        let discovered: Vec<WorkspaceUnit> = candidate_roots
+            .iter()
+            .map(|r| unit_from_index(&repo_root, r, &indexed_paths, &ws_blobs, cfg.sonar_compat))
+            .collect();
+        if opts.packages.is_empty() {
+            discovered
+        } else {
+            resolve_requested_workspaces_from_index(
+                &repo_root,
+                &discovered,
+                &opts.packages,
+                &indexed_paths,
+                &ws_blobs,
+                cfg.sonar_compat,
+            )
+        }
+    } else {
+        let discovered = discover_workspaces(&repo_root, cfg.sonar_compat);
+        if opts.packages.is_empty() {
+            discovered
+        } else {
+            resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
+        }
     };
 
     // Build compiled glob sets once.
@@ -145,11 +216,21 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         normalize_cpd_identifiers: cfg.cpd.normalize_identifiers,
     };
 
-    // Discover files to analyze. In `--staged` mode, also ensure every non-excluded staged
-    // file (including newly added files, root-level scripts, or secret-bearing configs) is
-    // included and read strictly from the git index so unstaged edits never leak in.
-    let mut work_items =
-        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
+    // Discover files to analyze. In `--staged` mode, enumerate both sibling files and changed
+    // files directly from the git index (never the working tree) so deletions or unstaged edits
+    // in the working tree cannot hide findings or copy-paste clones.
+    let mut work_items = if opts.staged {
+        collect_files_from_index(
+            &repo_root,
+            &indexed_paths,
+            &workspaces,
+            &exclude_globs,
+            &test_globs,
+            &cpd_exclude_globs,
+        )
+    } else {
+        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs)
+    };
     if opts.staged
         && let Some(ref nc) = new_code
     {
@@ -408,21 +489,42 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
     }
 
     if !external_findings.is_empty() {
+        let extra_staged_sources: FxHashMap<String, String> = if opts.staged {
+            let missing: Vec<String> = external_findings
+                .iter()
+                .map(|f| f.file.clone())
+                .filter(|rel| !staged_sources.contains_key(rel))
+                .collect::<FxHashSet<_>>()
+                .into_iter()
+                .collect();
+            git_show_staged_files(&repo_root, &missing)
+        } else {
+            FxHashMap::default()
+        };
         let mut sup_cache: FxHashMap<String, SuppressionIndex> = FxHashMap::default();
         for mut f in external_findings {
-            if exclude_globs.is_match(&f.file) {
+            let matched_ws = match_workspace(&f.file, &workspaces);
+            if is_excluded_path(&f.file, matched_ws, &exclude_globs) {
                 continue;
             }
             let sup = sup_cache.entry(f.file.clone()).or_insert_with(|| {
-                fs::read_to_string(repo_root.join(&f.file))
-                    .map(|src| SuppressionIndex::parse(&src, cfg.compat_nosonar))
-                    .unwrap_or_default()
+                if opts.staged {
+                    staged_sources
+                        .get(&f.file)
+                        .or_else(|| extra_staged_sources.get(&f.file))
+                        .map(|src| SuppressionIndex::parse(src, cfg.compat_nosonar))
+                        .unwrap_or_default()
+                } else {
+                    fs::read_to_string(repo_root.join(&f.file))
+                        .map(|src| SuppressionIndex::parse(&src, cfg.compat_nosonar))
+                        .unwrap_or_default()
+                }
             });
             if sup.is_suppressed(f.span.start_line, &f.rule_id, f.sonar_id.as_deref()) {
                 suppressed_counter.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            f.package = match_workspace(&f.file, &workspaces).map(|w| w.name.clone());
+            f.package = matched_ws.map(|w| w.name.clone());
             if !opts.packages.is_empty() && f.package.is_none() {
                 continue;
             }
@@ -645,6 +747,128 @@ fn resolve_requested_workspaces(
     }
 
     selected
+}
+
+fn match_root_prefix<'a>(rel_path: &str, roots: &'a [String]) -> Option<&'a str> {
+    roots
+        .iter()
+        .filter(|r| {
+            r.is_empty()
+                || rel_path.strip_prefix(r.as_str()).is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|r| r.len())
+        .map(String::as_str)
+}
+
+fn resolve_requested_workspaces_from_index(
+    repo_root: &Path,
+    discovered: &[WorkspaceUnit],
+    requested: &[String],
+    indexed_paths: &[String],
+    ws_blobs: &FxHashMap<String, String>,
+    sonar_compat: bool,
+) -> Vec<WorkspaceUnit> {
+    let mut selected = Vec::new();
+    let mut seen_roots = rustc_hash::FxHashSet::default();
+
+    for raw_sel in requested {
+        let sel = normalize_rel_path(raw_sel.trim()).trim_end_matches('/').to_string();
+        if sel.is_empty() {
+            continue;
+        }
+        let found = discovered.iter().find(|w| w.matches_selector(&sel)).cloned().or_else(|| {
+            let candidates = [
+                format!("packages/{sel}"),
+                format!("apps/{sel}"),
+                format!("services/{sel}"),
+                sel.clone(),
+            ];
+            candidates.into_iter().find_map(|cand| {
+                let prefix = format!("{cand}/");
+                if indexed_paths.iter().any(|p| p.starts_with(&prefix)) {
+                    let mut extra_paths = Vec::new();
+                    for name in ["package.json", "sonar-project.properties"] {
+                        let p = format!("{cand}/{name}");
+                        if indexed_paths.binary_search(&p).is_ok() && !ws_blobs.contains_key(&p) {
+                            extra_paths.push(p);
+                        }
+                    }
+                    if extra_paths.is_empty() {
+                        Some(unit_from_index(
+                            repo_root,
+                            &cand,
+                            indexed_paths,
+                            ws_blobs,
+                            sonar_compat,
+                        ))
+                    } else {
+                        let mut merged = ws_blobs.clone();
+                        merged.extend(git_show_staged_files(repo_root, &extra_paths));
+                        Some(unit_from_index(
+                            repo_root,
+                            &cand,
+                            indexed_paths,
+                            &merged,
+                            sonar_compat,
+                        ))
+                    }
+                } else {
+                    None
+                }
+            })
+        });
+
+        if let Some(mut unit) = found
+            && seen_roots.insert(unit.root.clone())
+        {
+            if !sel.contains('/') || sel.starts_with('@') {
+                unit.name = sel;
+            }
+            selected.push(unit);
+        }
+    }
+
+    selected
+}
+
+fn collect_files_from_index(
+    repo_root: &Path,
+    indexed_paths: &[String],
+    workspaces: &[WorkspaceUnit],
+    exclude_globs: &GlobSet,
+    test_globs: &GlobSet,
+    cpd_exclude_globs: &GlobSet,
+) -> Vec<FileWorkItem> {
+    let mut items = Vec::new();
+    let mut seen = FxHashSet::default();
+
+    for rel in indexed_paths {
+        let Some(w) = match_workspace(rel, workspaces) else {
+            continue;
+        };
+        if !is_in_workspace_sources(rel, w)
+            || is_excluded_path(rel, Some(w), exclude_globs)
+            || !seen.insert(rel.clone())
+        {
+            continue;
+        }
+        let abs_path = repo_root.join(rel);
+        if !is_scannable_staged_path(&abs_path) {
+            continue;
+        }
+        let is_test = is_test_path(rel, Some(w), test_globs);
+        let cpd_excluded = is_test || cpd_exclude_globs.is_match(rel);
+        items.push(FileWorkItem {
+            abs_path,
+            rel_path: rel.clone(),
+            package: Some(w.name.clone()),
+            is_test,
+            cpd_excluded,
+            secrets_only: false,
+        });
+    }
+
+    items
 }
 
 fn match_workspace<'a>(

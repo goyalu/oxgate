@@ -225,6 +225,37 @@ pub fn git_staged_new_code(
     Ok(parse_unified_diff(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// List all repo-relative paths present in the staged git index (`git ls-files --cached -z`).
+pub fn git_list_staged_files(repo_root: &Path) -> Result<Vec<String>, DiffError> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--cached",
+            "-z",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(DiffError::GitFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let mut paths: Vec<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(normalize_rel_path)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 /// Read multiple files from the staged git index (stage 0, `:<path>`) in a single
 /// `git cat-file --batch` invocation. Untracked or non-UTF-8 files are omitted.
 pub fn git_show_staged_files(repo_root: &Path, rel_paths: &[String]) -> FxHashMap<String, String> {
