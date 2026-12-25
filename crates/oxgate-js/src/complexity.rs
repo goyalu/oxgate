@@ -14,8 +14,9 @@
 use oxc_ast::ast::{
     ArrowFunctionExpression, BreakStatement, CallExpression, CatchClause, ConditionalExpression,
     ContinueStatement, DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement,
-    Function, IfStatement, LogicalExpression, LogicalOperator, Program, Statement, SwitchStatement,
-    VariableDeclarator, WhileStatement,
+    Function, IfStatement, LogicalExpression, LogicalOperator, MethodDefinition, ObjectProperty,
+    Program, PropertyDefinition, PropertyKey, Statement, SwitchStatement, VariableDeclarator,
+    WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::Span as OxcSpan;
@@ -23,74 +24,180 @@ use oxc_span::Span as OxcSpan;
 #[derive(Debug, Clone)]
 pub struct FunctionComplexity {
     pub name: String,
-    pub span: OxcSpan,
+    pub header_span: OxcSpan,
+    pub body_span: OxcSpan,
     pub score: u32,
 }
 
 /// Compute Cognitive Complexity for every top-level (and class-method / object-method)
 /// function in a program, matching SonarJS S3776 semantics.
 pub fn compute_program_complexity(program: &Program<'_>) -> Vec<FunctionComplexity> {
-    let mut finder = TopLevelFinder { results: Vec::new(), current_var_name: None };
+    let mut finder = TopLevelFinder {
+        source: program.source_text,
+        results: Vec::new(),
+        current_var_name: None,
+        current_member_name: None,
+    };
     finder.visit_program(program);
     finder.results
 }
 
-struct TopLevelFinder {
-    results: Vec<FunctionComplexity>,
-    current_var_name: Option<String>,
+fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    if let PropertyKey::PrivateIdentifier(id) = key {
+        return Some(format!("#{}", id.name));
+    }
+    key.static_name().and_then(|name| name.as_str().map(ToString::to_string))
 }
 
-impl TopLevelFinder {
-    fn measure_fn(&mut self, name: String, span: OxcSpan, f: &Function<'_>) {
+fn first_line_span(source: &str, span: OxcSpan) -> OxcSpan {
+    let start = (span.start as usize).min(source.len());
+    let end = (span.end as usize).min(source.len());
+    let slice = &source[start..end];
+    let rel_end =
+        slice.find('\n').map_or(slice.len(), |nl| slice[..nl].trim_end_matches('\r').len());
+    OxcSpan::new(span.start, span.start.saturating_add(rel_end as u32))
+}
+
+struct TopLevelFinder<'a> {
+    source: &'a str,
+    results: Vec<FunctionComplexity>,
+    current_var_name: Option<String>,
+    /// Display-only name for class/object properties (NOT a lexical recursion binding).
+    current_member_name: Option<String>,
+}
+
+impl TopLevelFinder<'_> {
+    fn measure_fn(
+        &mut self,
+        name: String,
+        recursion_name: Option<String>,
+        header_span: OxcSpan,
+        body_span: OxcSpan,
+        f: &Function<'_>,
+    ) {
         if f.body.is_none() {
             return;
         }
-        let mut calc = ComplexityCalc {
-            score: 0,
-            nesting: 0,
-            fn_name: if name == "<anonymous>" { None } else { Some(name.clone()) },
-        };
+        let mut calc = ComplexityCalc { score: 0, nesting: 0, fn_name: recursion_name };
         if let Some(ref body) = f.body {
             calc.visit_function_body(body);
         }
-        self.results.push(FunctionComplexity { name, span, score: calc.score });
+        self.results.push(FunctionComplexity { name, header_span, body_span, score: calc.score });
     }
 
-    fn measure_arrow(&mut self, name: String, span: OxcSpan, a: &ArrowFunctionExpression<'_>) {
-        let mut calc = ComplexityCalc {
-            score: 0,
-            nesting: 0,
-            fn_name: if name == "<anonymous>" { None } else { Some(name.clone()) },
-        };
+    fn measure_arrow(
+        &mut self,
+        name: String,
+        recursion_name: Option<String>,
+        header_span: OxcSpan,
+        body_span: OxcSpan,
+        a: &ArrowFunctionExpression<'_>,
+    ) {
+        let mut calc = ComplexityCalc { score: 0, nesting: 0, fn_name: recursion_name };
         calc.visit_arrow_function_body(&a.body);
-        self.results.push(FunctionComplexity { name, span, score: calc.score });
+        self.results.push(FunctionComplexity { name, header_span, body_span, score: calc.score });
     }
 }
 
-impl<'a> Visit<'a> for TopLevelFinder {
+impl<'a> Visit<'a> for TopLevelFinder<'a> {
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
-        let prev = self.current_var_name.take();
+        let prev_var = self.current_var_name.take();
+        let prev_member = self.current_member_name.take();
         if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id {
             self.current_var_name = Some(id.name.to_string());
         }
         walk::walk_variable_declarator(self, decl);
-        self.current_var_name = prev;
+        self.current_var_name = prev_var;
+        self.current_member_name = prev_member;
+    }
+
+    fn visit_method_definition(&mut self, def: &MethodDefinition<'a>) {
+        // Visit decorators and computed property keys first so executable functions inside them
+        // are still analyzed independently without inheriting enclosing names.
+        let prev_var = self.current_var_name.take();
+        let prev_member = self.current_member_name.take();
+        for decorator in &def.decorators {
+            self.visit_decorator(decorator);
+        }
+        if def.computed {
+            self.visit_property_key(&def.key);
+        }
+        self.current_var_name = prev_var;
+        self.current_member_name = prev_member;
+
+        let name = property_key_name(&def.key).unwrap_or_else(|| "<anonymous>".to_string());
+        let header_span = first_line_span(self.source, def.span);
+        // Class methods do not create a bare lexical binding for their method name: a bare call
+        // `render()` inside `class C { render() { render(); } }` invokes an outer function, not
+        // `this.render()`. Only an explicit `func.id` (if any) binds lexically.
+        let recursion_name = def.value.id.as_ref().map(|id| id.name.to_string());
+        self.measure_fn(name, recursion_name, header_span, def.span, &def.value);
+        // Do not recurse into method body: nested functions are folded into this method's score.
+    }
+
+    fn visit_property_definition(&mut self, def: &PropertyDefinition<'a>) {
+        let prev_var = self.current_var_name.take();
+        let prev_member = self.current_member_name.take();
+        for decorator in &def.decorators {
+            self.visit_decorator(decorator);
+        }
+        if def.computed {
+            self.visit_property_key(&def.key);
+        }
+        if let Some(val) = &def.value {
+            if matches!(
+                val,
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            ) {
+                self.current_member_name = property_key_name(&def.key);
+            }
+            self.visit_expression(val);
+        }
+        self.current_var_name = prev_var;
+        self.current_member_name = prev_member;
+    }
+
+    fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
+        let prev_var = self.current_var_name.take();
+        let prev_member = self.current_member_name.take();
+        if prop.computed {
+            self.visit_property_key(&prop.key);
+        }
+        if matches!(
+            &prop.value,
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        ) {
+            self.current_member_name = property_key_name(&prop.key);
+        }
+        self.visit_expression(&prop.value);
+        self.current_var_name = prev_var;
+        self.current_member_name = prev_member;
     }
 
     fn visit_function(&mut self, func: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {
-        let name = func
+        let lexical_name = func
             .id
             .as_ref()
             .map(|id| id.name.to_string())
-            .or_else(|| self.current_var_name.clone())
+            .or_else(|| self.current_var_name.clone());
+        let display_name = lexical_name
+            .clone()
+            .or_else(|| self.current_member_name.clone())
             .unwrap_or_else(|| "<anonymous>".to_string());
-        self.measure_fn(name, func.span, func);
+        let header_span =
+            func.id.as_ref().map_or_else(|| first_line_span(self.source, func.span), |id| id.span);
+        self.measure_fn(display_name, lexical_name, header_span, func.span, func);
         // Do not recurse: nested functions are folded into their enclosing function's S3776 score.
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-        let name = self.current_var_name.clone().unwrap_or_else(|| "<anonymous>".to_string());
-        self.measure_arrow(name, arrow.span, arrow);
+        let lexical_name = self.current_var_name.clone();
+        let display_name = lexical_name
+            .clone()
+            .or_else(|| self.current_member_name.clone())
+            .unwrap_or_else(|| "<anonymous>".to_string());
+        let header_span = first_line_span(self.source, arrow.span);
+        self.measure_arrow(display_name, lexical_name, header_span, arrow.span, arrow);
         // Do not recurse into nested arrows (accounted for in parent score).
     }
 }

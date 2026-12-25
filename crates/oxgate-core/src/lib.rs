@@ -8,7 +8,9 @@ pub use config::{
     Config, DepsConfig, GateConfig, SonarProperties, WorkspaceDepsConfig, WorkspaceUnit,
     discover_workspaces, expand_workspace_globs, read_workspace_globs, unit_from_dir,
 };
-pub use diff::{NewCodeMap, git_new_code, parse_unified_diff};
+pub use diff::{
+    NewCodeMap, git_new_code, git_show_file, git_show_files, parse_unified_diff, resolve_git_base,
+};
 pub use gate::evaluate_gate;
 pub use model::{
     Category, CoverageSummary, DuplicateBlock, DuplicationSummary, Finding, GateConditionResult,

@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "ignore",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-coverage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "oxgate-core",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-cpd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxgate-core",
  "rayon",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-deps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "globset",
  "ignore",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-js"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-reporters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxgate-core",
  "oxgate-sarif",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-sarif"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxgate-core",
  "serde",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "oxgate-secrets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "oxgate-core",
  "regex",

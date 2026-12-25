@@ -3,16 +3,19 @@ use globset::GlobSet;
 use ignore::WalkBuilder;
 use oxgate_core::{
     Category, Config, CoverageSummary, Finding, GateStatus, NewCodeMap, PackageReport, ScanReport,
-    Severity, SuppressionIndex, WorkspaceUnit, discover_workspaces, evaluate_gate, git_new_code,
-    normalize_rel_path, unit_from_dir,
+    Severity, Span, SuppressionIndex, WorkspaceUnit, discover_workspaces, evaluate_gate,
+    git_new_code, git_show_files, normalize_rel_path, resolve_git_base, unit_from_dir,
 };
 use oxgate_coverage::CoverageData;
 use oxgate_cpd::{CpdOptions, Token, TokenizedFile, detect_duplicates, package_duplication};
-use oxgate_js::{JsAnalyzerConfig, analyze_js_file, is_js_ts_file};
+use oxgate_js::{
+    FunctionComplexityInfo, JsAnalyzerConfig, analyze_js_complexity, analyze_js_file,
+    is_formatting_only_js_change, is_js_ts_file,
+};
 use oxgate_sarif::read_sarif_file;
 use oxgate_secrets::scan_secrets;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,13 +74,15 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
     };
 
-    let new_code: Option<NewCodeMap> = match &opts.base_ref {
+    let mut new_code: Option<NewCodeMap> = match &opts.base_ref {
         Some(base) => Some(
             git_new_code(&repo_root, base)
                 .with_context(|| format!("failed to compute git diff against '{base}'"))?,
         ),
         None => None,
     };
+    let resolved_base: Option<String> =
+        opts.base_ref.as_deref().and_then(|base| resolve_git_base(&repo_root, base));
 
     // Build compiled glob sets once.
     let mut all_exclusions = cfg.exclude.clone();
@@ -93,16 +98,59 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
     let cov_exclude_globs = Config::build_globset(&all_cov_exclusions)?;
     let cpd_exclude_globs = Config::build_globset(&all_cpd_exclusions)?;
 
-    // Discover files to analyze.
-    let work_items =
-        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
-
     let js_cfg = JsAnalyzerConfig {
         max_cognitive_complexity: cfg.rules.max_cognitive_complexity,
         rule_overrides: cfg.rules.overrides.clone(),
         emit_cpd_tokens: cfg.cpd.enabled,
         normalize_cpd_identifiers: cfg.cpd.normalize_identifiers,
     };
+
+    // Exclude 100% formatting-only JS/TS files from `new_code` so formatter migrations never
+    // false-fail new_violations, new_coverage, or new_duplicated_lines_density. Cache base
+    // sources for changed non-formatting-only JS/TS files for differential S3776 analysis.
+    let mut base_js_sources: FxHashMap<String, String> = FxHashMap::default();
+    if let (Some(nc), Some(base_rev)) = (new_code.as_mut(), resolved_base.as_deref()) {
+        let changed_js_files: Vec<String> = nc
+            .iter()
+            .map(|(rel, _)| rel.clone())
+            .filter(|rel| is_js_ts_file(Path::new(rel)))
+            .collect();
+        let fetched_bases = git_show_files(&repo_root, base_rev, &changed_js_files);
+        let formatting_only_files: Vec<String> = fetched_bases
+            .par_iter()
+            .filter_map(|(rel, base_src)| {
+                let head_src = fs::read_to_string(repo_root.join(rel)).ok()?;
+                let is_test = test_globs.is_match(rel);
+                if is_formatting_only_js_change(rel, base_src, &head_src)
+                    && !has_newly_exposed_suppressed_findings(
+                        rel,
+                        base_src,
+                        &head_src,
+                        is_test,
+                        cfg.compat_nosonar,
+                        &js_cfg,
+                    )
+                {
+                    Some(rel.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let formatting_only_set: FxHashSet<String> = formatting_only_files.into_iter().collect();
+        for rel in &formatting_only_set {
+            nc.remove_file(rel);
+        }
+        for (rel, base_src) in fetched_bases {
+            if !formatting_only_set.contains(&rel) {
+                base_js_sources.insert(rel, base_src);
+            }
+        }
+    }
+
+    // Discover files to analyze.
+    let work_items =
+        collect_files(&repo_root, &workspaces, &exclude_globs, &test_globs, &cpd_exclude_globs);
 
     // Parallel Rayon pass: parse each file once, run JS/TS rules + secrets + CPD tokenization.
     let suppressed_counter = AtomicUsize::new(0);
@@ -114,6 +162,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
             let suppressions = SuppressionIndex::parse(&source, cfg.compat_nosonar);
 
             let mut findings = Vec::new();
+            let mut js_complexities = Vec::new();
             let mut cpd_file = None;
 
             if is_js_ts_file(&item.abs_path) {
@@ -124,6 +173,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                     item.is_test,
                     &js_cfg,
                 );
+                js_complexities = js_out.function_complexities;
                 findings.extend(js_out.findings);
                 if cfg.cpd.enabled && !item.cpd_excluded && !js_out.cpd_tokens.is_empty() {
                     cpd_file = Some(TokenizedFile {
@@ -149,6 +199,24 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                 ));
             }
 
+            // Compute exact base-ref differential complexity for files with S3776 findings.
+            let new_complexity_spans: Option<FxHashSet<Span>> = new_code.as_ref().and_then(|nc| {
+                if !findings.iter().any(|f| f.rule_id == "js/cognitive-complexity") {
+                    return None;
+                }
+                if !nc.contains_file(&item.rel_path) {
+                    return Some(FxHashSet::default());
+                }
+                resolve_new_complexity_spans(
+                    &item.rel_path,
+                    &js_complexities,
+                    nc,
+                    resolved_base.is_some(),
+                    base_js_sources.get(&item.rel_path).map(String::as_str),
+                    cfg.rules.max_cognitive_complexity,
+                )
+            });
+
             // Apply suppressions and tag `is_new`.
             let mut kept = Vec::with_capacity(findings.len());
             let mut local_suppressed = 0usize;
@@ -159,7 +227,14 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                     continue;
                 }
                 if let Some(ref nc) = new_code {
-                    f.is_new = nc.touches_span(&f.file, f.span.start_line, f.span.end_line);
+                    if f.rule_id == "js/cognitive-complexity" {
+                        f.is_new = match &new_complexity_spans {
+                            Some(spans) => spans.contains(&f.span),
+                            None => nc.is_new_line(&f.file, f.span.start_line),
+                        };
+                    } else {
+                        f.is_new = nc.touches_span(&f.file, f.span.start_line, f.span.end_line);
+                    }
                 }
                 kept.push(f);
             }
@@ -509,6 +584,226 @@ fn collect_files(
     }
 
     items
+}
+
+/// Return `true` when wrapping or moving a suppression comment in `head_src` exposed at least one
+/// native finding that was suppressed in `base_src`.
+fn has_newly_exposed_suppressed_findings(
+    rel_path: &str,
+    base_src: &str,
+    head_src: &str,
+    is_test: bool,
+    compat_nosonar: bool,
+    js_cfg: &JsAnalyzerConfig,
+) -> bool {
+    let base_sup = SuppressionIndex::parse(base_src, compat_nosonar);
+    if base_sup.is_empty() {
+        return false;
+    }
+    let head_sup = SuppressionIndex::parse(head_src, compat_nosonar);
+    let mut check_cfg = js_cfg.clone();
+    check_cfg.emit_cpd_tokens = false;
+    let count_unsuppressed = |src: &str, sup: &SuppressionIndex| -> FxHashMap<String, usize> {
+        let out = analyze_js_file(rel_path, None, src, is_test, &check_cfg);
+        let mut counts: FxHashMap<String, usize> = FxHashMap::default();
+        for f in out.findings {
+            if !sup.is_suppressed(f.span.start_line, &f.rule_id, f.sonar_id.as_deref()) {
+                *counts.entry(f.rule_id).or_insert(0) += 1;
+            }
+        }
+        counts
+    };
+    let base_counts = count_unsuppressed(base_src, &base_sup);
+    let head_counts = count_unsuppressed(head_src, &head_sup);
+    head_counts.iter().any(|(rule, &head_n)| head_n > base_counts.get(rule).copied().unwrap_or(0))
+}
+
+fn fn_touches_new_code(fc: &FunctionComplexityInfo, rel_path: &str, nc: &NewCodeMap) -> bool {
+    nc.touches_span(rel_path, fc.body_span.start_line, fc.body_span.end_line)
+        || nc.touches_span(rel_path, fc.header_span.start_line, fc.header_span.end_line)
+}
+
+fn resolve_new_complexity_spans(
+    rel_path: &str,
+    head_fns: &[FunctionComplexityInfo],
+    nc: &NewCodeMap,
+    has_resolved_base: bool,
+    base_source: Option<&str>,
+    max_complexity: u32,
+) -> Option<FxHashSet<Span>> {
+    let any_touched_violation = head_fns
+        .iter()
+        .any(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc));
+    if !any_touched_violation {
+        return Some(FxHashSet::default());
+    }
+    if !has_resolved_base {
+        return None;
+    }
+    let Some(base_src) = base_source else {
+        // Brand-new file not present in base: every touched complex function is new.
+        return Some(
+            head_fns
+                .iter()
+                .filter(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc))
+                .map(|fc| fc.header_span)
+                .collect(),
+        );
+    };
+    let base_fns = analyze_js_complexity(rel_path, base_src)?;
+    Some(classify_new_complexity_violations(rel_path, head_fns, &base_fns, nc, max_complexity))
+}
+
+/// Align all head functions of a given name to their base counterparts before comparing scores.
+///
+/// Using order-preserving minimum-cost alignment over **all** head functions (including untouched
+/// functions and touched functions whose complexity dropped below the threshold) guarantees that
+/// simplifying one method/callback (`25 -> 10`) consumes its own base score instead of donating it
+/// to a sibling method/callback whose complexity increased (`10 -> 20`).
+fn align_same_name_functions(
+    rel_path: &str,
+    heads: &[&FunctionComplexityInfo],
+    bases: &[&FunctionComplexityInfo],
+    nc: &NewCodeMap,
+) -> Vec<Option<usize>> {
+    let m = heads.len();
+    let n = bases.len();
+    if m == 0 || n == 0 {
+        return vec![None; m];
+    }
+
+    let touched: Vec<bool> = heads.iter().map(|h| fn_touches_new_code(h, rel_path, nc)).collect();
+    let pair_cost = |hi: usize, bi: usize| -> u64 {
+        let h = heads[hi];
+        let b = bases[bi];
+        let line_diff = u64::from(h.header_span.start_line.abs_diff(b.header_span.start_line));
+        let score_diff = u64::from(h.score.abs_diff(b.score));
+        if !touched[hi] && h.score == b.score {
+            line_diff.min(500)
+        } else {
+            1_000 + score_diff.min(100) * 10 + line_diff.min(1_000)
+        }
+    };
+
+    // Exact order-preserving sequence alignment when the table fits comfortably in L2 cache.
+    if m.saturating_mul(n) <= 250_000 {
+        const SKIP_COST: u64 = 10_000;
+        let cols = n + 1;
+        let mut dp = vec![0u64; (m + 1) * cols];
+        // Choice table: 0 = pair (i-1, j-1), 1 = skip head (i-1), 2 = skip base (j-1)
+        let mut choice = vec![0u8; (m + 1) * cols];
+
+        for i in 1..=m {
+            dp[i * cols] = (i as u64) * SKIP_COST;
+            choice[i * cols] = 1;
+        }
+        for j in 1..=n {
+            dp[j] = (j as u64) * SKIP_COST;
+            choice[j] = 2;
+        }
+
+        for i in 1..=m {
+            for j in 1..=n {
+                let match_c = dp[(i - 1) * cols + (j - 1)] + pair_cost(i - 1, j - 1);
+                let skip_h = dp[(i - 1) * cols + j] + SKIP_COST;
+                let skip_b = dp[i * cols + (j - 1)] + SKIP_COST;
+
+                let idx = i * cols + j;
+                if match_c <= skip_h && match_c <= skip_b {
+                    dp[idx] = match_c;
+                    choice[idx] = 0;
+                } else if skip_h <= skip_b {
+                    dp[idx] = skip_h;
+                    choice[idx] = 1;
+                } else {
+                    dp[idx] = skip_b;
+                    choice[idx] = 2;
+                }
+            }
+        }
+
+        let mut matched = vec![None; m];
+        let (mut i, mut j) = (m, n);
+        while i > 0 || j > 0 {
+            match choice[i * cols + j] {
+                0 => {
+                    matched[i - 1] = Some(j - 1);
+                    i -= 1;
+                    j -= 1;
+                }
+                1 => i -= 1,
+                _ => j -= 1,
+            }
+        }
+        return matched;
+    }
+
+    // Greedy fallback for pathological files with thousands of same-name functions.
+    let mut matched = vec![None; m];
+    let mut base_used = vec![false; n];
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by_key(|&hi| u8::from(touched[hi]));
+    for hi in order {
+        let best = (0..n).filter(|&bi| !base_used[bi]).min_by_key(|&bi| pair_cost(hi, bi));
+        if let Some(bi) = best {
+            matched[hi] = Some(bi);
+            base_used[bi] = true;
+        }
+    }
+    matched
+}
+
+fn classify_new_complexity_violations(
+    rel_path: &str,
+    head_fns: &[FunctionComplexityInfo],
+    base_fns: &[FunctionComplexityInfo],
+    nc: &NewCodeMap,
+    max_complexity: u32,
+) -> FxHashSet<Span> {
+    let mut head_by_name: FxHashMap<&str, Vec<&FunctionComplexityInfo>> = FxHashMap::default();
+    for fc in head_fns {
+        head_by_name.entry(fc.name.as_str()).or_default().push(fc);
+    }
+    let mut base_by_name: FxHashMap<&str, Vec<&FunctionComplexityInfo>> = FxHashMap::default();
+    for fc in base_fns {
+        base_by_name.entry(fc.name.as_str()).or_default().push(fc);
+    }
+
+    let mut new_spans = FxHashSet::default();
+
+    for (name, heads) in head_by_name {
+        let has_touched_violation = heads
+            .iter()
+            .any(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc));
+        if !has_touched_violation {
+            continue;
+        }
+
+        let Some(bases) = base_by_name.get(name) else {
+            for fc in heads {
+                if fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc) {
+                    new_spans.insert(fc.header_span);
+                }
+            }
+            continue;
+        };
+
+        let alignment = align_same_name_functions(rel_path, &heads, bases, nc);
+        for (hi, h) in heads.iter().enumerate() {
+            if h.score <= max_complexity || !fn_touches_new_code(h, rel_path, nc) {
+                continue;
+            }
+            let worsened_or_new = match alignment[hi] {
+                Some(bi) => h.score > bases[bi].score,
+                None => true,
+            };
+            if worsened_or_new {
+                new_spans.insert(h.header_span);
+            }
+        }
+    }
+
+    new_spans
 }
 
 fn try_run_oxlint_sarif(repo_root: &Path) -> Option<Vec<Finding>> {
