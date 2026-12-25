@@ -150,23 +150,35 @@ pub struct CoverageSummary {
 
 impl CoverageSummary {
     pub fn line_pct(&self) -> Option<f64> {
-        (self.lines_total > 0)
-            .then(|| (self.lines_covered as f64 / self.lines_total as f64) * 100.0)
+        if self.lines_total == 0 {
+            None
+        } else {
+            Some((self.lines_covered as f64 / self.lines_total as f64) * 100.0)
+        }
     }
 
     pub fn branch_pct(&self) -> Option<f64> {
-        (self.branches_total > 0)
-            .then(|| (self.branches_covered as f64 / self.branches_total as f64) * 100.0)
+        if self.branches_total == 0 {
+            None
+        } else {
+            Some((self.branches_covered as f64 / self.branches_total as f64) * 100.0)
+        }
     }
 
     pub fn new_line_pct(&self) -> Option<f64> {
-        (self.new_lines_total > 0)
-            .then(|| (self.new_lines_covered as f64 / self.new_lines_total as f64) * 100.0)
+        if self.new_lines_total == 0 {
+            None
+        } else {
+            Some((self.new_lines_covered as f64 / self.new_lines_total as f64) * 100.0)
+        }
     }
 
     pub fn new_branch_pct(&self) -> Option<f64> {
-        (self.new_branches_total > 0)
-            .then(|| (self.new_branches_covered as f64 / self.new_branches_total as f64) * 100.0)
+        if self.new_branches_total == 0 {
+            None
+        } else {
+            Some((self.new_branches_covered as f64 / self.new_branches_total as f64) * 100.0)
+        }
     }
 
     pub fn merge_from(&mut self, other: &Self) {
@@ -222,8 +234,11 @@ impl DuplicationSummary {
     }
 
     pub fn new_density_pct(&self) -> Option<f64> {
-        (self.new_lines > 0)
-            .then(|| (self.new_duplicated_lines as f64 / self.new_lines as f64) * 100.0)
+        if self.new_lines == 0 {
+            None
+        } else {
+            Some((self.new_duplicated_lines as f64 / self.new_lines as f64) * 100.0)
+        }
     }
 }
 
