@@ -210,11 +210,11 @@ mod tests {
     fn detects_real_keys_and_ignores_headers_certs_and_placeholders() {
         // Public certificate -> ignored
         let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
-        assert!(scan_secrets("src/cert.pem", None, cert, false, true).is_empty());
+        assert_eq!(scan_secrets("src/cert.pem", None, cert, false, true), Vec::new());
 
         // PEM header stripper without key body -> ignored
         let parser_code = "const clean = pem.replace('-----BEGIN PRIVATE KEY-----', '');";
-        assert!(scan_secrets("src/pem.js", None, parser_code, false, true).is_empty());
+        assert_eq!(scan_secrets("src/pem.js", None, parser_code, false, true), Vec::new());
 
         // Actual private key body -> caught!
         let real_pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----";
@@ -222,9 +222,9 @@ mod tests {
 
         // Placeholder AWS key -> ignored
         let fake_aws = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
-        assert!(
-            scan_secrets("src/a.js", None, &format!("const k = '{fake_aws}';"), false, true)
-                .is_empty()
+        assert_eq!(
+            scan_secrets("src/a.js", None, &format!("const k = '{fake_aws}';"), false, true),
+            Vec::new()
         );
 
         // Real-shaped AWS key -> caught!
@@ -241,6 +241,6 @@ mod tests {
 
         // X.509 RSA SubjectPublicKeyInfo DER public key -> NOT a private key secret!
         let spki_pub = "const cfg = { private_key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7MhgHC5qIDAQAB' };";
-        assert!(scan_secrets("src/pay.js", None, spki_pub, false, true).is_empty());
+        assert_eq!(scan_secrets("src/pay.js", None, spki_pub, false, true), Vec::new());
     }
 }
