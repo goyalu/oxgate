@@ -562,6 +562,10 @@ fn parse_workspace_globs(pkg_json: Option<&str>, pnpm_yaml: Option<&str>) -> Vec
     patterns
 }
 
+fn compile_workspace_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|g| g.compile_matcher())
+}
+
 /// Discover workspace root directories purely from git-index paths and root manifest blobs.
 pub fn discover_workspace_roots_from_index(
     indexed_paths: &[String],
@@ -588,8 +592,8 @@ pub fn discover_workspace_roots_from_index(
         let trimmed = raw.trim();
         if let Some(neg) = trimmed.strip_prefix('!') {
             let clean = normalize_rel_path(neg).trim_end_matches('/').to_string();
-            if let Ok(g) = GlobBuilder::new(&clean).literal_separator(true).build() {
-                exclude_globs.push(g.compile_matcher());
+            if let Some(m) = compile_workspace_glob(&clean) {
+                exclude_globs.push(m);
             }
             continue;
         }
@@ -599,8 +603,8 @@ pub fn discover_workspace_roots_from_index(
         }
         if !clean.contains(['*', '?', '[']) {
             direct_dirs.insert(clean);
-        } else if let Ok(g) = GlobBuilder::new(&clean).literal_separator(true).build() {
-            include_globs.push(g.compile_matcher());
+        } else if let Some(m) = compile_workspace_glob(&clean) {
+            include_globs.push(m);
         }
     }
 
@@ -646,8 +650,8 @@ pub fn expand_workspace_globs(repo_root: &Path, patterns: &[String]) -> Vec<Path
         let trimmed = raw.trim();
         if let Some(neg) = trimmed.strip_prefix('!') {
             let clean = normalize_rel_path(neg).trim_end_matches('/').to_string();
-            if let Ok(g) = Glob::new(&clean) {
-                exclude_globs.push(g.compile_matcher());
+            if let Some(m) = compile_workspace_glob(&clean) {
+                exclude_globs.push(m);
             }
             continue;
         }
@@ -660,8 +664,8 @@ pub fn expand_workspace_globs(repo_root: &Path, patterns: &[String]) -> Vec<Path
             if cand.is_dir() {
                 direct_dirs.push((clean, cand));
             }
-        } else if let Ok(g) = Glob::new(&clean) {
-            include_globs.push((clean, g.compile_matcher()));
+        } else if let Some(m) = compile_workspace_glob(&clean) {
+            include_globs.push((clean, m));
         }
     }
 
@@ -799,5 +803,27 @@ sonar.javascript.lcov.reportPaths=./coverage/lcov.info
             None,
         );
         assert_eq!(roots, vec!["packages/a"]);
+    }
+
+    #[test]
+    fn disk_and_index_workspace_discovery_agree_on_nested_globs_and_exclusions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let root_pkg = r#"{"workspaces": ["components/**", "!components/*"]}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        for dir in ["components/direct", "components/group/app"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("package.json"), r#"{"name": "x"}"#).unwrap();
+        }
+        let disk_roots: Vec<String> =
+            discover_workspaces(root, true).into_iter().map(|w| w.root).collect();
+        let indexed = vec![
+            "package.json".to_string(),
+            "components/direct/package.json".to_string(),
+            "components/group/app/package.json".to_string(),
+        ];
+        let index_roots = discover_workspace_roots_from_index(&indexed, Some(root_pkg), None);
+        assert_eq!(disk_roots, vec!["components/group/app"]);
+        assert_eq!(index_roots, disk_roots);
     }
 }
