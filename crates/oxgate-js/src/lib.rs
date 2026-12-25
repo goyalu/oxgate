@@ -89,69 +89,62 @@ pub fn analyze_js_complexity(rel_path: &str, source: &str) -> Option<Vec<Functio
     )
 }
 
-fn extract_ident_tokens(text: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            tokens.push(&text[start..i]);
-        } else {
-            i += 1;
-        }
-    }
-    tokens
+struct AstAnchorCollector {
+    positions: Vec<u32>,
 }
 
-fn comment_anchor(source: &str, comment: &oxc_ast::ast::Comment) -> Vec<String> {
-    let start = (comment.span.start as usize).min(source.len());
-    let end = (comment.span.end as usize).min(source.len());
-    let line_start = source[..start].rfind('\n').map_or(0, |nl| nl + 1);
-    let before = source[line_start..start].trim();
-    if !before.is_empty() {
-        // Inline comment: anchor to the last few identifier/keyword tokens preceding it on the
-        // same line so relocating a suppression to another statement is detected.
-        let toks = extract_ident_tokens(before);
-        let skip = toks.len().saturating_sub(3);
-        return toks[skip..].iter().map(|s| (*s).to_string()).collect();
+impl AstAnchorCollector {
+    fn record(&mut self, span: OxcSpan) {
+        self.positions.push(span.start);
+        self.positions.push(span.end);
+    }
+}
+
+impl<'a> Visit<'a> for AstAnchorCollector {
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        self.record(stmt.span());
+        walk::walk_statement(self, stmt);
     }
 
-    // Standalone comment: anchor to the first few identifier/keyword tokens following it
-    // (skipping blank lines / adjacent comments) so moving a next-line directive is detected.
-    let rest = &source[end..];
-    for line in rest.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
-            continue;
-        }
-        let toks = extract_ident_tokens(trimmed);
-        if !toks.is_empty() {
-            return toks.into_iter().take(3).map(ToString::to_string).collect();
-        }
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        self.record(expr.span());
+        walk::walk_expression(self, expr);
     }
-    Vec::new()
+
+    fn visit_binding_identifier(&mut self, ident: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.record(ident.span);
+    }
 }
 
 fn normalized_comments(
     source: &str,
-    comments: &[oxc_ast::ast::Comment],
-) -> Vec<(String, Vec<String>)> {
-    comments
+    program: &oxc_ast::ast::Program<'_>,
+) -> Vec<(String, usize, bool)> {
+    if program.comments.is_empty() {
+        return Vec::new();
+    }
+    let mut collector = AstAnchorCollector { positions: Vec::new() };
+    collector.visit_program(program);
+    collector.positions.sort_unstable();
+
+    program
+        .comments
         .iter()
         .map(|c| {
-            let span = c.content_span();
-            let start = (span.start as usize).min(source.len());
-            let end = (span.end as usize).min(source.len());
-            let body = normalize_ws(source.get(start..end).unwrap_or(""));
-            let anchor = comment_anchor(source, c);
-            (body, anchor)
+            let content = c.content_span();
+            let c_start = (content.start as usize).min(source.len());
+            let c_end = (content.end as usize).min(source.len());
+            let body = normalize_ws(source.get(c_start..c_end).unwrap_or(""));
+
+            let start = (c.span.start as usize).min(source.len());
+            let line_start = source[..start].rfind('\n').map_or(0, |nl| nl + 1);
+            let is_inline = !source[line_start..start].trim().is_empty();
+
+            // Position relative to AST node boundaries is invariant to line wrapping,
+            // indentation, semicolons, trailing commas, and redundant parentheses, while
+            // reliably detecting when a comment is relocated to a different statement.
+            let slot = collector.positions.partition_point(|&pos| pos <= c.span.start);
+            (body, slot, is_inline)
         })
         .collect()
 }
@@ -183,8 +176,8 @@ pub fn is_formatting_only_js_change(rel_path: &str, base_source: &str, head_sour
     }
 
     base_ret.program.content_eq(&head_ret.program)
-        && normalized_comments(base_source, &base_ret.program.comments)
-            == normalized_comments(head_source, &head_ret.program.comments)
+        && normalized_comments(base_source, &base_ret.program)
+            == normalized_comments(head_source, &head_ret.program)
 }
 
 pub fn is_js_ts_file(path: &Path) -> bool {
@@ -1164,6 +1157,18 @@ const x = a
             "src/a.js",
             "  // keep note\n  const out = arr.sort();\n",
             "// keep note\nconst out = arr.sort()\n"
+        ));
+        // Line-wrapping a statement before its trailing comment IS still formatting-only.
+        assert!(is_formatting_only_js_change(
+            "src/a.js",
+            "const out = arr.sort(); // oxgate-ignore S2871\n",
+            "const out =\n    arr.sort(); // oxgate-ignore S2871\n"
+        ));
+        // Moving an inline suppression onto its own line before the next statement is NOT formatting-only.
+        assert!(!is_formatting_only_js_change(
+            "src/a.js",
+            "arr.sort(); // oxgate-ignore S2871\nother.sort();\n",
+            "arr.sort();\n// oxgate-ignore S2871\nother.sort();\n"
         ));
     }
 
