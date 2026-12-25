@@ -14,8 +14,9 @@
 use oxc_ast::ast::{
     ArrowFunctionExpression, BreakStatement, CallExpression, CatchClause, ConditionalExpression,
     ContinueStatement, DoWhileStatement, Expression, ForInStatement, ForOfStatement, ForStatement,
-    Function, IfStatement, LogicalExpression, LogicalOperator, Program, Statement, SwitchStatement,
-    VariableDeclarator, WhileStatement,
+    Function, IfStatement, LogicalExpression, LogicalOperator, MethodDefinition, ObjectProperty,
+    Program, PropertyDefinition, PropertyKey, Statement, SwitchStatement, VariableDeclarator,
+    WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::Span as OxcSpan;
@@ -35,6 +36,13 @@ pub fn compute_program_complexity(program: &Program<'_>) -> Vec<FunctionComplexi
         TopLevelFinder { source: program.source_text, results: Vec::new(), current_var_name: None };
     finder.visit_program(program);
     finder.results
+}
+
+fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    if let PropertyKey::PrivateIdentifier(id) = key {
+        return Some(format!("#{}", id.name));
+    }
+    key.static_name().and_then(|name| name.as_str().map(ToString::to_string))
 }
 
 fn first_line_span(source: &str, span: OxcSpan) -> OxcSpan {
@@ -99,6 +107,43 @@ impl<'a> Visit<'a> for TopLevelFinder<'a> {
         }
         walk::walk_variable_declarator(self, decl);
         self.current_var_name = prev;
+    }
+
+    fn visit_method_definition(&mut self, def: &MethodDefinition<'a>) {
+        let name = property_key_name(&def.key).unwrap_or_else(|| "<anonymous>".to_string());
+        let header_span = first_line_span(self.source, def.span);
+        self.measure_fn(name, header_span, def.span, &def.value);
+        // Do not recurse: nested functions are folded into this method's S3776 score.
+    }
+
+    fn visit_property_definition(&mut self, def: &PropertyDefinition<'a>) {
+        if let Some(val) = &def.value
+            && matches!(
+                val,
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+            )
+            && let Some(prop_name) = property_key_name(&def.key)
+        {
+            let prev = self.current_var_name.replace(prop_name);
+            self.visit_expression(val);
+            self.current_var_name = prev;
+            return;
+        }
+        walk::walk_property_definition(self, def);
+    }
+
+    fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
+        if matches!(
+            &prop.value,
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        ) && let Some(prop_name) = property_key_name(&prop.key)
+        {
+            let prev = self.current_var_name.replace(prop_name);
+            self.visit_expression(&prop.value);
+            self.current_var_name = prev;
+            return;
+        }
+        walk::walk_object_property(self, prop);
     }
 
     fn visit_function(&mut self, func: &Function<'a>, _flags: oxc_syntax::scope::ScopeFlags) {

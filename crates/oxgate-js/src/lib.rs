@@ -89,9 +89,25 @@ pub fn analyze_js_complexity(rel_path: &str, source: &str) -> Option<Vec<Functio
     )
 }
 
+fn normalized_comments(source: &str, comments: &[oxc_ast::ast::Comment]) -> Vec<String> {
+    comments
+        .iter()
+        .map(|c| {
+            let span = c.content_span();
+            let start = (span.start as usize).min(source.len());
+            let end = (span.end as usize).min(source.len());
+            normalize_ws(source.get(start..end).unwrap_or(""))
+        })
+        .collect()
+}
+
 /// Return `true` when `base_source` and `head_source` parse to the exact same semantic AST
-/// (ignoring whitespace, newlines, comments, quote style, semicolons, trailing commas, and
-/// redundant grouping parentheses). Returns `false` if either source has syntax errors.
+/// (ignoring whitespace, newlines, quote style, semicolons, trailing commas, and redundant
+/// grouping parentheses) and preserve the same normalized comment sequence.
+///
+/// Comment additions, removals, or text edits (such as removing `// oxgate-ignore`, `// NOSONAR`,
+/// or linter/coverage directives) return `false` so newly exposed findings remain classified as
+/// new code. Returns `false` if either source has syntax errors.
 pub fn is_formatting_only_js_change(rel_path: &str, base_source: &str, head_source: &str) -> bool {
     if base_source == head_source {
         return true;
@@ -112,6 +128,8 @@ pub fn is_formatting_only_js_change(rel_path: &str, base_source: &str, head_sour
     }
 
     base_ret.program.content_eq(&head_ret.program)
+        && normalized_comments(base_source, &base_ret.program.comments)
+            == normalized_comments(head_source, &head_ret.program.comments)
 }
 
 pub fn is_js_ts_file(path: &Path) -> bool {
@@ -1074,5 +1092,38 @@ const x = a
         ));
         // Syntax error must conservatively return false.
         assert!(!is_formatting_only_js_change("src/a.js", "const n = 1;", "const n = ;"));
+        // Removing or changing a suppression comment must NOT be treated as formatting-only.
+        assert!(!is_formatting_only_js_change(
+            "src/a.js",
+            "const out = arr.sort(); // oxgate-ignore S2871\n",
+            "const out = arr.sort();\n"
+        ));
+        // Re-indenting an unchanged comment IS still formatting-only.
+        assert!(is_formatting_only_js_change(
+            "src/a.js",
+            "  // keep note\n  const out = arr.sort();\n",
+            "// keep note\nconst out = arr.sort()\n"
+        ));
+    }
+
+    #[test]
+    fn complexity_names_class_and_object_methods_stably() {
+        let code = r"
+class Worker {
+    handleRequest(x) { return x ? 1 : 2; }
+    #privateStep(x) { return x ? 1 : 2; }
+    arrowField = (x) => (x ? 1 : 2);
+}
+const handlers = {
+    onEvent(x) { return x ? 1 : 2; },
+    onArrow: (x) => (x ? 1 : 2),
+};
+";
+        let fns = analyze_js_complexity("src/worker.js", code).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["handleRequest", "#privateStep", "arrowField", "onEvent", "onArrow"]
+        );
     }
 }

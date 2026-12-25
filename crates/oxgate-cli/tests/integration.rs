@@ -641,3 +641,239 @@ export function beta(items, flag) {
         report["findings"]
     );
 }
+
+#[test]
+fn removing_suppression_comment_is_not_treated_as_formatting_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/sort.js"),
+        "export function sortItems(arr) {\n    return arr.sort(); // oxgate-ignore S2871\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base with suppression"]);
+
+    git(root, &["checkout", "-b", "feat/remove-suppression"]);
+    fs::write(
+        root.join("src/sort.js"),
+        "export function sortItems(arr) {\n    return arr.sort();\n}\n",
+    )
+    .unwrap();
+    git(root, &["add", "src/sort.js"]);
+    git(root, &["commit", "-m", "remove oxgate-ignore"]);
+
+    let (code, report) = run_oxgate_json(root, "main");
+    assert_eq!(code, Some(1), "removing suppression must fail gate: {report}");
+    assert_eq!(report["gate"]["status"], "failed");
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["rule_id"] == "js/array-sort-compare" && f["is_new"] == true),
+        "newly exposed S2871 finding must be marked is_new: {findings:?}"
+    );
+}
+
+#[test]
+fn opposite_complexity_changes_in_sibling_anonymous_and_class_methods_still_fail_gate() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    // Base has two anonymous callbacks: first has score 25, second has score 10.
+    // Also a class with two methods: alpha (25) and beta (10).
+    let base_src = r"function registerCallback(fn) {
+    return fn;
+}
+
+registerCallback((a, b, c, d, e) => {
+    let n = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    n += 2;
+                }
+            }
+        }
+    }
+    return n;
+});
+
+registerCallback((a, b, c, d) => {
+    let m = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    m += 1;
+                }
+            }
+        }
+    }
+    return m;
+});
+
+export class Processor {
+    alpha(a, b, c, d, e) {
+        let n = 0;
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        if (e) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        n += 2;
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
+    beta(a, b, c, d) {
+        let m = 0;
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        m += 1;
+                    }
+                }
+            }
+        }
+        return m;
+    }
+}
+";
+    fs::write(root.join("src/siblings.js"), base_src).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // PR simplifies first callback & alpha from 25 -> 10, while worsening second callback & beta
+    // from 10 -> 20. Neither worsened function may borrow the simplified sibling's old score!
+    git(root, &["checkout", "-b", "feat/opposite-changes"]);
+    let head_src = r"function registerCallback(fn) {
+    return fn;
+}
+
+registerCallback((a, b, c, d) => {
+    let n = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+});
+
+registerCallback((a, b, c, d, e) => {
+    let m = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        m += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            if (c) {
+                m += 2;
+            }
+        }
+    }
+    return m;
+});
+
+export class Processor {
+    alpha(a, b, c, d) {
+        let n = 0;
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        return n;
+    }
+
+    beta(a, b, c, d, e) {
+        let m = 0;
+        if (a) {
+            if (b) {
+                if (c) {
+                    if (d) {
+                        if (e) {
+                            m += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (a) {
+            if (b) {
+                if (c) {
+                    m += 2;
+                }
+            }
+        }
+        return m;
+    }
+}
+";
+    fs::write(root.join("src/siblings.js"), head_src).unwrap();
+    git(root, &["add", "src/siblings.js"]);
+    git(root, &["commit", "-m", "simplify first sibling and worsen second"]);
+
+    let (code, report) = run_oxgate_json(root, "main");
+    assert_eq!(code, Some(1), "worsened sibling complexity must fail gate: {report}");
+    assert_eq!(report["gate"]["status"], "failed");
+    let new_cc: Vec<&serde_json::Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "js/cognitive-complexity" && f["is_new"] == true)
+        .collect();
+    assert_eq!(
+        new_cc.len(),
+        2,
+        "both worsened anonymous callback and beta method must be new: {new_cc:?}"
+    );
+    assert!(new_cc.iter().any(|f| f["message"].as_str().unwrap().contains("'<anonymous>'")));
+    assert!(new_cc.iter().any(|f| f["message"].as_str().unwrap().contains("'beta'")));
+}

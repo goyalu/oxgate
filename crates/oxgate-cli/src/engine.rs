@@ -612,6 +612,105 @@ fn resolve_new_complexity_spans(
     Some(classify_new_complexity_violations(rel_path, head_fns, &base_fns, nc, max_complexity))
 }
 
+/// Align all head functions of a given name to their base counterparts before comparing scores.
+///
+/// Using order-preserving minimum-cost alignment over **all** head functions (including untouched
+/// functions and touched functions whose complexity dropped below the threshold) guarantees that
+/// simplifying one method/callback (`25 -> 10`) consumes its own base score instead of donating it
+/// to a sibling method/callback whose complexity increased (`10 -> 20`).
+fn align_same_name_functions(
+    rel_path: &str,
+    heads: &[&FunctionComplexityInfo],
+    bases: &[&FunctionComplexityInfo],
+    nc: &NewCodeMap,
+) -> Vec<Option<usize>> {
+    let m = heads.len();
+    let n = bases.len();
+    if m == 0 || n == 0 {
+        return vec![None; m];
+    }
+
+    let touched: Vec<bool> = heads.iter().map(|h| fn_touches_new_code(h, rel_path, nc)).collect();
+    let pair_cost = |hi: usize, bi: usize| -> u64 {
+        let h = heads[hi];
+        let b = bases[bi];
+        let line_diff = u64::from(h.header_span.start_line.abs_diff(b.header_span.start_line));
+        let score_diff = u64::from(h.score.abs_diff(b.score));
+        if !touched[hi] && h.score == b.score {
+            line_diff.min(500)
+        } else {
+            1_000 + score_diff.min(100) * 10 + line_diff.min(1_000)
+        }
+    };
+
+    // Exact order-preserving sequence alignment when the table fits comfortably in L2 cache.
+    if m.saturating_mul(n) <= 250_000 {
+        const SKIP_COST: u64 = 10_000;
+        let cols = n + 1;
+        let mut dp = vec![0u64; (m + 1) * cols];
+        // Choice table: 0 = pair (i-1, j-1), 1 = skip head (i-1), 2 = skip base (j-1)
+        let mut choice = vec![0u8; (m + 1) * cols];
+
+        for i in 1..=m {
+            dp[i * cols] = (i as u64) * SKIP_COST;
+            choice[i * cols] = 1;
+        }
+        for j in 1..=n {
+            dp[j] = (j as u64) * SKIP_COST;
+            choice[j] = 2;
+        }
+
+        for i in 1..=m {
+            for j in 1..=n {
+                let match_c = dp[(i - 1) * cols + (j - 1)] + pair_cost(i - 1, j - 1);
+                let skip_h = dp[(i - 1) * cols + j] + SKIP_COST;
+                let skip_b = dp[i * cols + (j - 1)] + SKIP_COST;
+
+                let idx = i * cols + j;
+                if match_c <= skip_h && match_c <= skip_b {
+                    dp[idx] = match_c;
+                    choice[idx] = 0;
+                } else if skip_h <= skip_b {
+                    dp[idx] = skip_h;
+                    choice[idx] = 1;
+                } else {
+                    dp[idx] = skip_b;
+                    choice[idx] = 2;
+                }
+            }
+        }
+
+        let mut matched = vec![None; m];
+        let (mut i, mut j) = (m, n);
+        while i > 0 || j > 0 {
+            match choice[i * cols + j] {
+                0 => {
+                    matched[i - 1] = Some(j - 1);
+                    i -= 1;
+                    j -= 1;
+                }
+                1 => i -= 1,
+                _ => j -= 1,
+            }
+        }
+        return matched;
+    }
+
+    // Greedy fallback for pathological files with thousands of same-name functions.
+    let mut matched = vec![None; m];
+    let mut base_used = vec![false; n];
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by_key(|&hi| u8::from(touched[hi]));
+    for hi in order {
+        let best = (0..n).filter(|&bi| !base_used[bi]).min_by_key(|&bi| pair_cost(hi, bi));
+        if let Some(bi) = best {
+            matched[hi] = Some(bi);
+            base_used[bi] = true;
+        }
+    }
+    matched
+}
+
 fn classify_new_complexity_violations(
     rel_path: &str,
     head_fns: &[FunctionComplexityInfo],
@@ -631,71 +730,32 @@ fn classify_new_complexity_violations(
     let mut new_spans = FxHashSet::default();
 
     for (name, heads) in head_by_name {
-        let touched_violations: Vec<&FunctionComplexityInfo> = heads
+        let has_touched_violation = heads
             .iter()
-            .copied()
-            .filter(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc))
-            .collect();
-        if touched_violations.is_empty() {
+            .any(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc));
+        if !has_touched_violation {
             continue;
         }
 
         let Some(bases) = base_by_name.get(name) else {
-            for fc in touched_violations {
-                new_spans.insert(fc.header_span);
+            for fc in heads {
+                if fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc) {
+                    new_spans.insert(fc.header_span);
+                }
             }
             continue;
         };
 
-        let mut base_used = vec![false; bases.len()];
-
-        // Pass 1: Reserve base matches for untouched head functions of the same name so a
-        // newly added complex function (e.g. another `<anonymous>` callback) cannot steal an
-        // untouched pre-existing complex function's base score.
-        for h in heads.iter().copied().filter(|fc| !fn_touches_new_code(fc, rel_path, nc)) {
-            let best = bases
-                .iter()
-                .enumerate()
-                .filter(|(bi, _)| !base_used[*bi])
-                .min_by_key(|(_, b)| {
-                    (
-                        u8::from(b.score != h.score),
-                        h.header_span.start_line.abs_diff(b.header_span.start_line),
-                    )
-                })
-                .map(|(bi, _)| bi);
-            if let Some(bi) = best {
-                base_used[bi] = true;
+        let alignment = align_same_name_functions(rel_path, &heads, bases, nc);
+        for (hi, h) in heads.iter().enumerate() {
+            if h.score <= max_complexity || !fn_touches_new_code(h, rel_path, nc) {
+                continue;
             }
-        }
-
-        // Pass 2: Match touched violations against remaining base functions with
-        // `base_score >= head_score`, preferring exact score matches and closest line.
-        let mut head_matched = vec![false; touched_violations.len()];
-        let mut candidates: Vec<(u8, u32, u32, usize, usize)> = Vec::new();
-        for (hi, h) in touched_violations.iter().enumerate() {
-            for (bi, b) in bases.iter().enumerate() {
-                if !base_used[bi] && b.score >= h.score {
-                    candidates.push((
-                        u8::from(b.score != h.score),
-                        h.header_span.start_line.abs_diff(b.header_span.start_line),
-                        b.score,
-                        hi,
-                        bi,
-                    ));
-                }
-            }
-        }
-        candidates.sort_unstable();
-        for (_, _, _, hi, bi) in candidates {
-            if !head_matched[hi] && !base_used[bi] {
-                head_matched[hi] = true;
-                base_used[bi] = true;
-            }
-        }
-
-        for (hi, h) in touched_violations.iter().enumerate() {
-            if !head_matched[hi] {
+            let worsened_or_new = match alignment[hi] {
+                Some(bi) => h.score > bases[bi].score,
+                None => true,
+            };
+            if worsened_or_new {
                 new_spans.insert(h.header_span);
             }
         }
