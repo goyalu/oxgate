@@ -1,0 +1,16 @@
+[package]
+name = "oxgate-cpd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Parallel Rabin-Karp token-normalized copy-paste detector with new-code duplication density for oxgate"
+
+[dependencies]
+oxgate-core.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

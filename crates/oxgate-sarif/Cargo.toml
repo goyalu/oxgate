@@ -1,0 +1,16 @@
+[package]
+name = "oxgate-sarif"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SARIF 2.1.0 reader (ingest oxlint, semgrep, clippy, ruff) and exporter (GitHub Code Scanning) for oxgate"
+
+[dependencies]
+oxgate-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "oxgate-coverage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LCOV, Istanbul JSON, and Cobertura XML parser with exact PR new-code line and branch coverage for oxgate"
+
+[dependencies]
+oxgate-core.workspace = true
+globset.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

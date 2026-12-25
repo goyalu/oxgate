@@ -1,0 +1,16 @@
+[package]
+name = "oxgate-reporters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Terminal, GitHub PR Markdown, GitHub Actions annotations, SARIF, and JSON metrics reporters for oxgate"
+
+[dependencies]
+oxgate-core.workspace = true
+oxgate-sarif.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

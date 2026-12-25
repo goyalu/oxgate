@@ -1,0 +1,155 @@
+use oxgate_core::{Category, Severity};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RuleMeta {
+    pub id: &'static str,
+    pub sonar_id: &'static str,
+    pub category: Category,
+    pub default_severity: Severity,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+pub const RULES: &[RuleMeta] = &[
+    RuleMeta {
+        id: "js/cognitive-complexity",
+        sonar_id: "S3776",
+        category: Category::CodeSmell,
+        default_severity: Severity::Error,
+        title: "Cognitive Complexity of functions should not be too high",
+        description: "Refactor overly complex functions to keep control-flow nesting and branching easy to reason about.",
+    },
+    RuleMeta {
+        id: "js/prefer-error-rejection",
+        sonar_id: "S6671",
+        category: Category::CodeSmell,
+        default_severity: Severity::Error,
+        title: "Promise rejection reasons should be Error instances",
+        description: "Reject Promises with an Error object so stack traces and error metadata are preserved.",
+    },
+    RuleMeta {
+        id: "js/collapsible-if",
+        sonar_id: "S1066",
+        category: Category::CodeSmell,
+        default_severity: Severity::Warning,
+        title: "Collapsible 'if' statements should be merged",
+        description: "Merge directly nested 'if' statements without 'else' clauses into a single condition.",
+    },
+    RuleMeta {
+        id: "js/no-return-await",
+        sonar_id: "S4326",
+        category: Category::CodeSmell,
+        default_severity: Severity::Warning,
+        title: "Redundant 'return await' outside try/catch",
+        description: "Returning a Promise directly from an async function avoids unnecessary microtask wrapping.",
+    },
+    RuleMeta {
+        id: "js/array-sort-compare",
+        sonar_id: "S2871",
+        category: Category::Bug,
+        default_severity: Severity::Warning,
+        title: "Provide a compare function to Array.prototype.sort()",
+        description: "Default Array.sort() converts elements to strings and sorts lexicographically by UTF-16 code units.",
+    },
+    RuleMeta {
+        id: "js/prefer-regex-literal",
+        sonar_id: "S6325",
+        category: Category::CodeSmell,
+        default_severity: Severity::Warning,
+        title: "Prefer regular expression literals over static 'new RegExp()'",
+        description: "Use a regex literal when pattern and flags are static strings to avoid double-escaping bugs.",
+    },
+    RuleMeta {
+        id: "js/prefer-optional-chain",
+        sonar_id: "S6582",
+        category: Category::CodeSmell,
+        default_severity: Severity::Warning,
+        title: "Prefer optional chaining over guard '&&' property access",
+        description: "Replace 'a && a.b' guard expressions with concise optional chaining 'a?.b'.",
+    },
+    RuleMeta {
+        id: "js/no-identical-branches",
+        sonar_id: "S1871",
+        category: Category::Bug,
+        default_severity: Severity::Error,
+        title: "Conditional branches should not have identical implementations",
+        description: "Two branches in an if/else or ternary expression execute the exact same code.",
+    },
+    RuleMeta {
+        id: "js/no-one-iteration-loop",
+        sonar_id: "S1751",
+        category: Category::Bug,
+        default_severity: Severity::Error,
+        title: "Loops with at most one iteration should be refactored",
+        description: "Unconditional return, throw, or break on the loop's main path prevents iteration.",
+    },
+    RuleMeta {
+        id: "js/no-duplicate-case",
+        sonar_id: "S1871",
+        category: Category::Bug,
+        default_severity: Severity::Error,
+        title: "Switch statements should not contain duplicate case labels",
+        description: "Duplicate switch case expressions are unreachable and almost always indicate a typo.",
+    },
+    RuleMeta {
+        id: "js/no-unused-vars",
+        sonar_id: "S1481",
+        category: Category::CodeSmell,
+        default_severity: Severity::Warning,
+        title: "Unused local variables should be removed",
+        description: "Remove dead local bindings or prefix intentionally ignored variables with '_'.",
+    },
+    RuleMeta {
+        id: "js/no-unreachable",
+        sonar_id: "S1763",
+        category: Category::Bug,
+        default_severity: Severity::Error,
+        title: "Unreachable code should be removed",
+        description: "Code immediately following return, throw, break, or continue in the same block never runs.",
+    },
+    RuleMeta {
+        id: "js/no-eval",
+        sonar_id: "S1523",
+        category: Category::SecurityHotspot,
+        default_severity: Severity::Error,
+        title: "Dynamically executing code via eval/Function is a security hotspot",
+        description: "Avoid eval(), new Function(), and string-argument setTimeout/setInterval.",
+    },
+    RuleMeta {
+        id: "js/no-weak-hash",
+        sonar_id: "S4790",
+        category: Category::SecurityHotspot,
+        default_severity: Severity::Warning,
+        title: "Weak cryptographic hash algorithms (MD5/SHA-1) should not be used",
+        description: "Use SHA-256 or stronger hashes for integrity and security-sensitive operations.",
+    },
+    RuleMeta {
+        id: "js/no-redos-regex",
+        sonar_id: "S5852",
+        category: Category::SecurityHotspot,
+        default_severity: Severity::Warning,
+        title: "Regular expressions should not be vulnerable to catastrophic backtracking (ReDoS)",
+        description: "Avoid nested quantifiers like (a+)+ or (.*)+ that cause exponential backtracking.",
+    },
+    RuleMeta {
+        id: "js/no-insecure-http",
+        sonar_id: "S5332",
+        category: Category::SecurityHotspot,
+        default_severity: Severity::Warning,
+        title: "Using cleartext HTTP protocol is insecure",
+        description: "Use HTTPS instead of cleartext HTTP for non-localhost endpoints.",
+    },
+    RuleMeta {
+        id: "js/no-dom-xss",
+        sonar_id: "S5148",
+        category: Category::SecurityHotspot,
+        default_severity: Severity::Error,
+        title: "Direct HTML injection sink (innerHTML/document.write) is a security hotspot",
+        description: "Sanitize untrusted values or use safe DOM APIs (textContent) instead of raw HTML sinks.",
+    },
+];
+
+pub fn lookup_rule(id: &str) -> Option<&'static RuleMeta> {
+    RULES.iter().find(|r| r.id == id || r.sonar_id == id)
+}

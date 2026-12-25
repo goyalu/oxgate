@@ -1,0 +1,22 @@
+[package]
+name = "oxgate-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Oxc-powered JavaScript/TypeScript static analyzer, Sonar-way rules, exact S3776 cognitive complexity, and normalized CPD tokenizer"
+
+[dependencies]
+oxgate-core.workspace = true
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

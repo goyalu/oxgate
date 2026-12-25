@@ -1,0 +1,185 @@
+name: 'oxgate Quality Gate'
+description: 'Server-free, single-binary Rust Quality Gate & dependency analyzer built on Oxc — 100x faster SonarQube + Knip replacement'
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  version:
+    description: 'Pinned oxgate release tag to download (e.g. v0.1.0) or "latest"'
+    required: false
+    default: 'v0.1.0'
+  install-only:
+    description: 'Only install and cache the oxgate binary on PATH without running `oxgate check`'
+    required: false
+    default: 'false'
+  path:
+    description: 'Repository path to analyze (default: .)'
+    required: false
+    default: '.'
+  base-ref:
+    description: 'Git base ref for new-code PR Quality Gate (defaults to origin/${GITHUB_BASE_REF} on PRs)'
+    required: false
+    default: ''
+  config:
+    description: 'Optional path to oxgate.toml'
+    required: false
+    default: ''
+  packages:
+    description: 'Optional whitespace- or comma-separated workspace package names to check'
+    required: false
+    default: ''
+  import-sarif:
+    description: 'Optional SARIF 2.1.0 file to fold into the Quality Gate (e.g. oxlint --format sarif)'
+    required: false
+    default: ''
+  run-oxlint:
+    description: 'Automatically invoke oxlint --format sarif if available'
+    required: false
+    default: 'false'
+  no-fail:
+    description: 'Exit 0 even if the Quality Gate fails (report-only mode)'
+    required: false
+    default: 'false'
+
+outputs:
+  binary-path:
+    description: 'Path to the installed oxgate binary'
+    value: ${{ steps.install.outputs.binary_path }}
+  status:
+    description: 'Quality Gate outcome (passed, failed, or skipped when install-only is true)'
+    value: ${{ steps.run.outputs.status || 'skipped' }}
+  sarif-file:
+    description: 'Path to generated SARIF 2.1.0 report'
+    value: ${{ steps.run.outputs.sarif_file }}
+  json-file:
+    description: 'Path to generated JSON metrics report'
+    value: ${{ steps.run.outputs.json_file }}
+  markdown-file:
+    description: 'Path to generated Markdown PR comment'
+    value: ${{ steps.run.outputs.markdown_file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install oxgate binary
+      id: install
+      shell: bash
+      env:
+        REQ_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        VERSION="${REQ_VERSION}"
+        if [[ -z "$VERSION" || "$VERSION" == "latest" ]]; then
+          VERSION="$(curl -fsSL https://api.github.com/repos/goyalu/oxgate/releases/latest \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::Failed to resolve latest oxgate release version"
+            exit 1
+          fi
+        fi
+
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}:${ARCH}" in
+          Linux:x86_64)         TARGET="x86_64-unknown-linux-musl" ;;
+          Linux:aarch64|Linux:arm64) TARGET="aarch64-unknown-linux-musl" ;;
+          Darwin:arm64|Darwin:aarch64) TARGET="aarch64-apple-darwin" ;;
+          *)
+            echo "::error::Unsupported platform: ${OS}/${ARCH}"
+            exit 1
+            ;;
+        esac
+
+        CACHE_DIR="${HOME}/.cache/oxgate/${VERSION}"
+        BIN_PATH="${CACHE_DIR}/oxgate"
+
+        if [[ ! -x "$BIN_PATH" ]]; then
+          mkdir -p "$CACHE_DIR"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          ARCHIVE="oxgate-${VERSION}-${TARGET}.tar.gz"
+          BASE_URL="https://github.com/goyalu/oxgate/releases/download/${VERSION}"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+
+          EXPECTED_SHA="$(awk -v file="$ARCHIVE" '$2 == file || $2 == "*"file { print $1 }' "${TMP_DIR}/SHA256SUMS.txt")"
+          if [[ -z "$EXPECTED_SHA" ]]; then
+            echo "::error::Checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt"
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+          else
+            ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{ print $1 }')"
+          fi
+
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::SHA-256 verification failed for ${ARCHIVE} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+            exit 1
+          fi
+
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
+          install -m 0755 "${TMP_DIR}/oxgate" "$BIN_PATH"
+        fi
+
+        echo "$CACHE_DIR" >> "$GITHUB_PATH"
+        echo "binary_path=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+        "$BIN_PATH" --version
+
+    - name: Run oxgate Quality Gate
+      id: run
+      if: ${{ inputs.install-only != 'true' }}
+      shell: bash
+      env:
+        TARGET_PATH: ${{ inputs.path }}
+        BASE_REF: ${{ inputs.base-ref }}
+        CONFIG_PATH: ${{ inputs.config }}
+        PACKAGES: ${{ inputs.packages }}
+        IMPORT_SARIF: ${{ inputs.import-sarif }}
+        RUN_OXLINT: ${{ inputs.run-oxlint }}
+        NO_FAIL: ${{ inputs.no-fail }}
+        OXGATE_BIN: ${{ steps.install.outputs.binary_path }}
+      run: |
+        set -euo pipefail
+        ARGS=(check "${TARGET_PATH:-.}" --format github-annotations --markdown-out oxgate-comment.md --sarif-out oxgate.sarif --json-out oxgate-report.json)
+
+        if [[ -n "$BASE_REF" ]]; then
+          ARGS+=(--base "$BASE_REF")
+        elif [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+          ARGS+=(--base "origin/${GITHUB_BASE_REF}")
+        fi
+        if [[ -n "$CONFIG_PATH" ]]; then
+          ARGS+=(--config "$CONFIG_PATH")
+        fi
+        if [[ -n "$PACKAGES" ]]; then
+          for pkg in ${PACKAGES//,/ }; do
+            if [[ -n "$pkg" ]]; then
+              ARGS+=(-p "$pkg")
+            fi
+          done
+        fi
+        if [[ -n "$IMPORT_SARIF" ]]; then
+          ARGS+=(--import-sarif "$IMPORT_SARIF")
+        fi
+        if [[ "$RUN_OXLINT" == "true" ]]; then
+          ARGS+=(--run-oxlint)
+        fi
+        if [[ "$NO_FAIL" == "true" ]]; then
+          ARGS+=(--no-fail)
+        fi
+
+        echo "sarif_file=oxgate.sarif" >> "$GITHUB_OUTPUT"
+        echo "json_file=oxgate-report.json" >> "$GITHUB_OUTPUT"
+        echo "markdown_file=oxgate-comment.md" >> "$GITHUB_OUTPUT"
+
+        if "$OXGATE_BIN" "${ARGS[@]}"; then
+          echo "status=passed" >> "$GITHUB_OUTPUT"
+        else
+          echo "status=failed" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
