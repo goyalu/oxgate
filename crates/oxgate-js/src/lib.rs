@@ -7,16 +7,17 @@ use crate::rules::{RULES, lookup_rule};
 use crate::tokens::{CpdToken, tokenize_for_cpd};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BinaryOperator, BlockStatement,
-    CallExpression, ConditionalExpression, DoWhileStatement, Expression, ForInStatement,
-    ForOfStatement, ForStatement, Function, IfStatement, LogicalExpression, LogicalOperator,
-    NewExpression, RegExpLiteral, ReturnStatement, Statement, StringLiteral, SwitchStatement,
-    TemplateLiteral, TryStatement, WhileStatement,
+    Argument, AssignmentExpression, AssignmentTarget, BinaryOperator, BindingPattern,
+    BlockStatement, CallExpression, ConditionalExpression, DoWhileStatement, Expression,
+    ForInStatement, ForOfStatement, ForStatement, Function, IfStatement, LogicalExpression,
+    LogicalOperator, NewExpression, RegExpLiteral, ReturnStatement, Statement, StringLiteral,
+    SwitchStatement, TemplateLiteral, TryStatement, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
-use oxc_span::{GetSpan, SourceType, Span as OxcSpan};
+use oxc_span::{ContentEq, GetSpan, SourceType, Span as OxcSpan};
+use oxc_syntax::symbol::SymbolId;
 use oxgate_core::{Finding, LineIndex, Severity, Span};
 use rustc_hash::FxHashMap;
 use std::path::Path;
@@ -42,12 +43,75 @@ impl Default for JsAnalyzerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionComplexityInfo {
+    pub name: String,
+    pub score: u32,
+    pub header_span: Span,
+    pub body_span: Span,
+}
+
 #[derive(Debug, Default)]
 pub struct JsAnalysisOutput {
     pub findings: Vec<Finding>,
     pub cpd_tokens: Vec<CpdToken>,
+    pub function_complexities: Vec<FunctionComplexityInfo>,
     pub functions_analyzed: usize,
     pub max_cognitive_complexity: u32,
+}
+
+fn span_from_oxc(line_index: &LineIndex, s: OxcSpan) -> Span {
+    let (sl, sc) = line_index.line_col(s.start as usize);
+    let (el, ec) = line_index.line_col(s.end as usize);
+    Span { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+}
+
+/// Parse a JS/TS source and return Cognitive Complexity measurements for all top-level functions.
+pub fn analyze_js_complexity(rel_path: &str, source: &str) -> Option<Vec<FunctionComplexityInfo>> {
+    let source_type = SourceType::from_path(rel_path).unwrap_or_default();
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if !parsed.diagnostics.is_empty() && parsed.program.body.is_empty() {
+        return None;
+    }
+    let line_index = LineIndex::new(source);
+    let complexities = compute_program_complexity(&parsed.program);
+    Some(
+        complexities
+            .into_iter()
+            .map(|fc| FunctionComplexityInfo {
+                name: fc.name,
+                score: fc.score,
+                header_span: span_from_oxc(&line_index, fc.header_span),
+                body_span: span_from_oxc(&line_index, fc.body_span),
+            })
+            .collect(),
+    )
+}
+
+/// Return `true` when `base_source` and `head_source` parse to the exact same semantic AST
+/// (ignoring whitespace, newlines, comments, quote style, semicolons, trailing commas, and
+/// redundant grouping parentheses). Returns `false` if either source has syntax errors.
+pub fn is_formatting_only_js_change(rel_path: &str, base_source: &str, head_source: &str) -> bool {
+    if base_source == head_source {
+        return true;
+    }
+    let source_type = SourceType::from_path(rel_path).unwrap_or_default();
+    let opts = ParseOptions { preserve_parens: false, ..ParseOptions::default() };
+
+    let base_alloc = Allocator::default();
+    let base_ret = Parser::new(&base_alloc, base_source, source_type).with_options(opts).parse();
+    if !base_ret.diagnostics.is_empty() {
+        return false;
+    }
+
+    let head_alloc = Allocator::default();
+    let head_ret = Parser::new(&head_alloc, head_source, source_type).with_options(opts).parse();
+    if !head_ret.diagnostics.is_empty() {
+        return false;
+    }
+
+    base_ret.program.content_eq(&head_ret.program)
 }
 
 pub fn is_js_ts_file(path: &Path) -> bool {
@@ -92,14 +156,21 @@ pub fn analyze_js_file(
     if !is_test_file {
         let complexities = compute_program_complexity(&parsed.program);
         output.functions_analyzed = complexities.len();
+        output.function_complexities.reserve(complexities.len());
         for fc in complexities {
             if fc.score > output.max_cognitive_complexity {
                 output.max_cognitive_complexity = fc.score;
             }
+            output.function_complexities.push(FunctionComplexityInfo {
+                name: fc.name.clone(),
+                score: fc.score,
+                header_span: span_from_oxc(&line_index, fc.header_span),
+                body_span: span_from_oxc(&line_index, fc.body_span),
+            });
             if fc.score > cfg.max_cognitive_complexity {
                 ctx.report(
                     "js/cognitive-complexity",
-                    fc.span,
+                    fc.header_span,
                     format!(
                         "Refactor function '{}' to reduce its Cognitive Complexity from {} to the {} allowed.",
                         fc.name, fc.score, cfg.max_cognitive_complexity
@@ -136,6 +207,13 @@ pub fn analyze_js_file(
                 decl_node.kind(),
                 oxc_ast::AstKind::FormalParameter(_) | oxc_ast::AstKind::FormalParameterRest(_)
             ) {
+                continue;
+            }
+            // Skip destructured object properties that have a sibling `...rest` element
+            // (matches ESLint `ignoreRestSiblings: true`, Oxlint, and SonarJS S1481).
+            if let oxc_ast::AstKind::VariableDeclarator(decl) = decl_node.kind()
+                && is_object_rest_sibling(&decl.id, sym_id)
+            {
                 continue;
             }
             let scope_id = scoping.symbol_scope_id(sym_id);
@@ -197,9 +275,7 @@ impl<'a> LintContext<'a> {
     }
 
     fn span_of(&self, s: OxcSpan) -> Span {
-        let (sl, sc) = self.line_index.line_col(s.start as usize);
-        let (el, ec) = self.line_index.line_col(s.end as usize);
-        Span { start_line: sl, start_col: sc, end_line: el, end_col: ec }
+        span_from_oxc(self.line_index, s)
     }
 
     fn slice(&self, s: OxcSpan) -> &'a str {
@@ -297,6 +373,34 @@ impl<'a> AstRuleVisitor<'a, '_> {
                 Some("The loop body unconditionally exits on the first iteration.".into()),
             );
         }
+    }
+}
+
+fn is_direct_binding(pattern: &BindingPattern<'_>, target: SymbolId) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => id.symbol_id.get() == Some(target),
+        BindingPattern::AssignmentPattern(assign) => is_direct_binding(&assign.left, target),
+        _ => false,
+    }
+}
+
+fn is_object_rest_sibling(pattern: &BindingPattern<'_>, target: SymbolId) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => false,
+        BindingPattern::ObjectPattern(obj) => {
+            if obj.rest.is_some()
+                && obj.properties.iter().any(|p| is_direct_binding(&p.value, target))
+            {
+                return true;
+            }
+            obj.properties.iter().any(|p| is_object_rest_sibling(&p.value, target))
+                || obj.rest.as_ref().is_some_and(|r| is_object_rest_sibling(&r.argument, target))
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            arr.elements.iter().flatten().any(|el| is_object_rest_sibling(el, target))
+                || arr.rest.as_ref().is_some_and(|r| is_object_rest_sibling(&r.argument, target))
+        }
+        BindingPattern::AssignmentPattern(assign) => is_object_rest_sibling(&assign.left, target),
     }
 }
 
@@ -890,5 +994,85 @@ function badRegex() {
         assert!(ids.contains(&"js/array-sort-compare"), "got: {ids:?}");
         assert!(ids.contains(&"js/prefer-regex-literal"), "got: {ids:?}");
         assert!(ids.contains(&"js/no-redos-regex"), "got: {ids:?}");
+
+        // Cognitive complexity finding must be anchored to the function header line, not the whole body.
+        let cc = out.findings.iter().find(|f| f.rule_id == "js/cognitive-complexity").unwrap();
+        assert_eq!(cc.span.start_line, 2);
+        assert_eq!(cc.span.end_line, 2);
+        let fc = out.function_complexities.iter().find(|f| f.name == "complexFn").unwrap();
+        assert_eq!(fc.header_span, cc.span);
+        assert!(fc.body_span.end_line > fc.header_span.end_line);
+    }
+
+    #[test]
+    fn unused_vars_exempts_object_rest_siblings_but_flags_others() {
+        let code = r"
+export function transform(obj, list) {
+    const { drop, renamed: ignored = 1, ...keep } = obj;
+    const [{ omit, ...retained }] = list;
+    const { a, unusedNoRest } = obj;
+    const { dropped, ...unusedRest } = obj;
+    return [keep, retained, a];
+}
+";
+        let cfg = JsAnalyzerConfig::default();
+        let out = analyze_js_file("src/transform.js", Some("demo"), code, false, &cfg);
+        let unused: Vec<&str> = out
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "js/no-unused-vars")
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(
+            unused.iter().all(|m| !m.contains("'drop'")
+                && !m.contains("'ignored'")
+                && !m.contains("'omit'")
+                && !m.contains("'dropped'")),
+            "rest siblings should be exempt, got: {unused:?}"
+        );
+        assert!(
+            unused.iter().any(|m| m.contains("'unusedNoRest'")),
+            "destructured prop without rest should still be flagged, got: {unused:?}"
+        );
+        assert!(
+            unused.iter().any(|m| m.contains("'unusedRest'")),
+            "unused rest binding itself should still be flagged, got: {unused:?}"
+        );
+    }
+
+    #[test]
+    fn detects_formatting_only_js_changes_via_ast_equivalence() {
+        let base = r"
+const x = a ?
+    b ? 'yes' : 'no'
+    : (
+        items.map(item => {
+            return item.id;
+        })
+    );
+";
+        let reformatted = r#"
+const x = a
+    ? (b ? "yes" : "no")
+    : items.map((item) => {
+          return item.id
+      })
+"#;
+        assert!(is_formatting_only_js_change("src/a.js", base, reformatted));
+
+        // Precedence-changing parentheses must NOT be treated as formatting-only.
+        assert!(!is_formatting_only_js_change(
+            "src/a.js",
+            "const n = a + b * c;",
+            "const n = (a + b) * c;"
+        ));
+        // Real logic change must NOT be treated as formatting-only.
+        assert!(!is_formatting_only_js_change(
+            "src/a.js",
+            "const n = a ? 1 : 2;",
+            "const n = a ? 1 : 3;"
+        ));
+        // Syntax error must conservatively return false.
+        assert!(!is_formatting_only_js_change("src/a.js", "const n = 1;", "const n = ;"));
     }
 }

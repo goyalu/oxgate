@@ -3,16 +3,19 @@ use globset::GlobSet;
 use ignore::WalkBuilder;
 use oxgate_core::{
     Category, Config, CoverageSummary, Finding, GateStatus, NewCodeMap, PackageReport, ScanReport,
-    Severity, SuppressionIndex, WorkspaceUnit, discover_workspaces, evaluate_gate, git_new_code,
-    normalize_rel_path, unit_from_dir,
+    Severity, Span, SuppressionIndex, WorkspaceUnit, discover_workspaces, evaluate_gate,
+    git_new_code, git_show_files, normalize_rel_path, resolve_git_base, unit_from_dir,
 };
 use oxgate_coverage::CoverageData;
 use oxgate_cpd::{CpdOptions, Token, TokenizedFile, detect_duplicates, package_duplication};
-use oxgate_js::{JsAnalyzerConfig, analyze_js_file, is_js_ts_file};
+use oxgate_js::{
+    FunctionComplexityInfo, JsAnalyzerConfig, analyze_js_complexity, analyze_js_file,
+    is_formatting_only_js_change, is_js_ts_file,
+};
 use oxgate_sarif::read_sarif_file;
 use oxgate_secrets::scan_secrets;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,13 +74,48 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         resolve_requested_workspaces(&repo_root, &discovered, &opts.packages, cfg.sonar_compat)
     };
 
-    let new_code: Option<NewCodeMap> = match &opts.base_ref {
+    let mut new_code: Option<NewCodeMap> = match &opts.base_ref {
         Some(base) => Some(
             git_new_code(&repo_root, base)
                 .with_context(|| format!("failed to compute git diff against '{base}'"))?,
         ),
         None => None,
     };
+    let resolved_base: Option<String> =
+        opts.base_ref.as_deref().and_then(|base| resolve_git_base(&repo_root, base));
+
+    // Exclude 100% formatting-only JS/TS files from `new_code` so formatter migrations never
+    // false-fail new_violations, new_coverage, or new_duplicated_lines_density. Cache base
+    // sources for changed non-formatting-only JS/TS files for differential S3776 analysis.
+    let mut base_js_sources: FxHashMap<String, String> = FxHashMap::default();
+    if let (Some(nc), Some(base_rev)) = (new_code.as_mut(), resolved_base.as_deref()) {
+        let changed_js_files: Vec<String> = nc
+            .iter()
+            .map(|(rel, _)| rel.clone())
+            .filter(|rel| is_js_ts_file(Path::new(rel)))
+            .collect();
+        let fetched_bases = git_show_files(&repo_root, base_rev, &changed_js_files);
+        let formatting_only_files: Vec<String> = fetched_bases
+            .par_iter()
+            .filter_map(|(rel, base_src)| {
+                let head_src = fs::read_to_string(repo_root.join(rel)).ok()?;
+                if is_formatting_only_js_change(rel, base_src, &head_src) {
+                    Some(rel.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let formatting_only_set: FxHashSet<String> = formatting_only_files.into_iter().collect();
+        for rel in &formatting_only_set {
+            nc.remove_file(rel);
+        }
+        for (rel, base_src) in fetched_bases {
+            if !formatting_only_set.contains(&rel) {
+                base_js_sources.insert(rel, base_src);
+            }
+        }
+    }
 
     // Build compiled glob sets once.
     let mut all_exclusions = cfg.exclude.clone();
@@ -114,6 +152,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
             let suppressions = SuppressionIndex::parse(&source, cfg.compat_nosonar);
 
             let mut findings = Vec::new();
+            let mut js_complexities = Vec::new();
             let mut cpd_file = None;
 
             if is_js_ts_file(&item.abs_path) {
@@ -124,6 +163,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                     item.is_test,
                     &js_cfg,
                 );
+                js_complexities = js_out.function_complexities;
                 findings.extend(js_out.findings);
                 if cfg.cpd.enabled && !item.cpd_excluded && !js_out.cpd_tokens.is_empty() {
                     cpd_file = Some(TokenizedFile {
@@ -149,6 +189,24 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                 ));
             }
 
+            // Compute exact base-ref differential complexity for files with S3776 findings.
+            let new_complexity_spans: Option<FxHashSet<Span>> = new_code.as_ref().and_then(|nc| {
+                if !findings.iter().any(|f| f.rule_id == "js/cognitive-complexity") {
+                    return None;
+                }
+                if !nc.contains_file(&item.rel_path) {
+                    return Some(FxHashSet::default());
+                }
+                resolve_new_complexity_spans(
+                    &item.rel_path,
+                    &js_complexities,
+                    nc,
+                    resolved_base.is_some(),
+                    base_js_sources.get(&item.rel_path).map(String::as_str),
+                    cfg.rules.max_cognitive_complexity,
+                )
+            });
+
             // Apply suppressions and tag `is_new`.
             let mut kept = Vec::with_capacity(findings.len());
             let mut local_suppressed = 0usize;
@@ -159,7 +217,14 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                     continue;
                 }
                 if let Some(ref nc) = new_code {
-                    f.is_new = nc.touches_span(&f.file, f.span.start_line, f.span.end_line);
+                    if f.rule_id == "js/cognitive-complexity" {
+                        f.is_new = match &new_complexity_spans {
+                            Some(spans) => spans.contains(&f.span),
+                            None => nc.is_new_line(&f.file, f.span.start_line),
+                        };
+                    } else {
+                        f.is_new = nc.touches_span(&f.file, f.span.start_line, f.span.end_line);
+                    }
                 }
                 kept.push(f);
             }
@@ -509,6 +574,134 @@ fn collect_files(
     }
 
     items
+}
+
+fn fn_touches_new_code(fc: &FunctionComplexityInfo, rel_path: &str, nc: &NewCodeMap) -> bool {
+    nc.touches_span(rel_path, fc.body_span.start_line, fc.body_span.end_line)
+        || nc.touches_span(rel_path, fc.header_span.start_line, fc.header_span.end_line)
+}
+
+fn resolve_new_complexity_spans(
+    rel_path: &str,
+    head_fns: &[FunctionComplexityInfo],
+    nc: &NewCodeMap,
+    has_resolved_base: bool,
+    base_source: Option<&str>,
+    max_complexity: u32,
+) -> Option<FxHashSet<Span>> {
+    let any_touched_violation = head_fns
+        .iter()
+        .any(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc));
+    if !any_touched_violation {
+        return Some(FxHashSet::default());
+    }
+    if !has_resolved_base {
+        return None;
+    }
+    let Some(base_src) = base_source else {
+        // Brand-new file not present in base: every touched complex function is new.
+        return Some(
+            head_fns
+                .iter()
+                .filter(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc))
+                .map(|fc| fc.header_span)
+                .collect(),
+        );
+    };
+    let base_fns = analyze_js_complexity(rel_path, base_src)?;
+    Some(classify_new_complexity_violations(rel_path, head_fns, &base_fns, nc, max_complexity))
+}
+
+fn classify_new_complexity_violations(
+    rel_path: &str,
+    head_fns: &[FunctionComplexityInfo],
+    base_fns: &[FunctionComplexityInfo],
+    nc: &NewCodeMap,
+    max_complexity: u32,
+) -> FxHashSet<Span> {
+    let mut head_by_name: FxHashMap<&str, Vec<&FunctionComplexityInfo>> = FxHashMap::default();
+    for fc in head_fns {
+        head_by_name.entry(fc.name.as_str()).or_default().push(fc);
+    }
+    let mut base_by_name: FxHashMap<&str, Vec<&FunctionComplexityInfo>> = FxHashMap::default();
+    for fc in base_fns {
+        base_by_name.entry(fc.name.as_str()).or_default().push(fc);
+    }
+
+    let mut new_spans = FxHashSet::default();
+
+    for (name, heads) in head_by_name {
+        let touched_violations: Vec<&FunctionComplexityInfo> = heads
+            .iter()
+            .copied()
+            .filter(|fc| fc.score > max_complexity && fn_touches_new_code(fc, rel_path, nc))
+            .collect();
+        if touched_violations.is_empty() {
+            continue;
+        }
+
+        let Some(bases) = base_by_name.get(name) else {
+            for fc in touched_violations {
+                new_spans.insert(fc.header_span);
+            }
+            continue;
+        };
+
+        let mut base_used = vec![false; bases.len()];
+
+        // Pass 1: Reserve base matches for untouched head functions of the same name so a
+        // newly added complex function (e.g. another `<anonymous>` callback) cannot steal an
+        // untouched pre-existing complex function's base score.
+        for h in heads.iter().copied().filter(|fc| !fn_touches_new_code(fc, rel_path, nc)) {
+            let best = bases
+                .iter()
+                .enumerate()
+                .filter(|(bi, _)| !base_used[*bi])
+                .min_by_key(|(_, b)| {
+                    (
+                        u8::from(b.score != h.score),
+                        h.header_span.start_line.abs_diff(b.header_span.start_line),
+                    )
+                })
+                .map(|(bi, _)| bi);
+            if let Some(bi) = best {
+                base_used[bi] = true;
+            }
+        }
+
+        // Pass 2: Match touched violations against remaining base functions with
+        // `base_score >= head_score`, preferring exact score matches and closest line.
+        let mut head_matched = vec![false; touched_violations.len()];
+        let mut candidates: Vec<(u8, u32, u32, usize, usize)> = Vec::new();
+        for (hi, h) in touched_violations.iter().enumerate() {
+            for (bi, b) in bases.iter().enumerate() {
+                if !base_used[bi] && b.score >= h.score {
+                    candidates.push((
+                        u8::from(b.score != h.score),
+                        h.header_span.start_line.abs_diff(b.header_span.start_line),
+                        b.score,
+                        hi,
+                        bi,
+                    ));
+                }
+            }
+        }
+        candidates.sort_unstable();
+        for (_, _, _, hi, bi) in candidates {
+            if !head_matched[hi] && !base_used[bi] {
+                head_matched[hi] = true;
+                base_used[bi] = true;
+            }
+        }
+
+        for (hi, h) in touched_violations.iter().enumerate() {
+            if !head_matched[hi] {
+                new_spans.insert(h.header_span);
+            }
+        }
+    }
+
+    new_spans
 }
 
 fn try_run_oxlint_sarif(repo_root: &Path) -> Option<Vec<Finding>> {

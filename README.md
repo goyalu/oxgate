@@ -66,7 +66,7 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/goyalu/o
 - `aarch64-apple-darwin` (Apple Silicon macOS)
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl / aarch64-apple-darwin
 curl -fsSLO "https://github.com/goyalu/oxgate/releases/download/${VERSION}/oxgate-${VERSION}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/goyalu/oxgate/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -191,18 +191,18 @@ Map your `knip.config.js` fields directly into `[deps]` in `oxgate.toml`:
 ### Run Quality Gate directly
 
 ```yaml
-- uses: goyalu/oxgate/action@v0.1.0
+- uses: goyalu/oxgate/action@v0.1.1
   with:
-    version: v0.1.0
+    version: v0.1.1
     base-ref: origin/${{ github.base_ref }}
 ```
 
 ### Install-only mode (for custom `oxgate check` + `oxgate deps` steps)
 
 ```yaml
-- uses: goyalu/oxgate/action@v0.1.0
+- uses: goyalu/oxgate/action@v0.1.1
   with:
-    version: v0.1.0
+    version: v0.1.1
     install-only: 'true'
 
 - run: oxgate check . --base origin/${{ github.base_ref }} --markdown-out oxgate-comment.md

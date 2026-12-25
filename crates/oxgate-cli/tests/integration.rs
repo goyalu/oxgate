@@ -318,3 +318,326 @@ fn oxgate_deps_cli_supports_workspace_filter_json_annotations_and_exit_codes() {
         .expect("run oxgate deps --no-fail");
     assert_eq!(nofail_out.status.code(), Some(0));
 }
+
+const COMPLEX_NAMED_BASE: &str = r"export function authPolicy(a, b, c, d, e) {
+    let total = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    total += e ? 5 : 1;
+                }
+            }
+        }
+    }
+    if (b) {
+        if (c) {
+            if (d) {
+                if (e) {
+                    total += 10;
+                } else {
+                    total += 20;
+                }
+            }
+        }
+    }
+    if (a) {
+        total += 100;
+    }
+    return total;
+}
+";
+
+const COMPLEX_NEW_FN: &str = r"
+export function addedComplex(a, b, c, d, e) {
+    let n = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            n += 2;
+        }
+    }
+    return n;
+}
+";
+
+const COMPLEX_ANON_BASE: &str = r"function registerCallback(fn) {
+    return fn;
+}
+
+registerCallback((a, b, c, d, e) => {
+    let n = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            n += 2;
+        } else {
+            n += 3;
+        }
+    }
+    return n;
+});
+
+registerCallback((a, b, c, d, e) => {
+    let m = 0;
+    if (a) {
+        if (b) {
+            if (c) {
+                if (d) {
+                    if (e) {
+                        m += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (a) {
+        if (b) {
+            if (c) {
+                m += 2;
+            }
+        }
+    }
+    return m;
+});
+";
+
+fn run_oxgate_json(root: &Path, base: &str) -> (Option<i32>, serde_json::Value) {
+    let bin = env!("CARGO_BIN_EXE_oxgate");
+    let out = Command::new(bin)
+        .args(["check", &root.to_string_lossy(), "--base", base, "--format", "json"])
+        .output()
+        .expect("run oxgate");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid json ({err}); stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), report)
+}
+
+#[test]
+fn differential_cognitive_complexity_handles_legacy_edits_increases_new_fns_and_anonymous_callbacks()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/policy.js"), COMPLEX_NAMED_BASE).unwrap();
+    fs::write(root.join("src/callbacks.js"), COMPLEX_ANON_BASE).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // Test 1: Editing a line inside pre-existing 27-complexity named function (27 -> 27) =>
+    // is_new == false, gate PASSED, and finding span is anchored to header line 1.
+    git(root, &["checkout", "-b", "test-1-same-score"]);
+    let edited_same = COMPLEX_NAMED_BASE.replace("total += 100;", "total += 200;");
+    fs::write(root.join("src/policy.js"), &edited_same).unwrap();
+    git(root, &["add", "src/policy.js"]);
+    git(root, &["commit", "-m", "edit line without increasing complexity"]);
+
+    let (code1, report1) = run_oxgate_json(root, "main");
+    assert_eq!(code1, Some(0), "27 -> 27 edit should pass gate: {report1}");
+    assert_eq!(report1["gate"]["status"], "passed");
+    let policy_cc = report1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule_id"] == "js/cognitive-complexity" && f["file"] == "src/policy.js")
+        .expect("policy complexity finding present");
+    assert_eq!(policy_cc["is_new"], false);
+    assert!(policy_cc["message"].as_str().unwrap().contains("from 27 to"));
+    assert_eq!(policy_cc["span"]["start_line"], 1);
+    assert_eq!(policy_cc["span"]["end_line"], 1);
+
+    // Test 2: Adding a branch inside that same pre-existing 27-complexity function (27 -> 29) =>
+    // is_new == true, gate FAILED.
+    git(root, &["checkout", "-b", "test-2-worse-score", "main"]);
+    let edited_worse = COMPLEX_NAMED_BASE
+        .replace("total += 100;", "if (e) {\n            total += 100;\n        }");
+    fs::write(root.join("src/policy.js"), &edited_worse).unwrap();
+    git(root, &["add", "src/policy.js"]);
+    git(root, &["commit", "-m", "add branch inside authPolicy"]);
+
+    let (code2, report2) = run_oxgate_json(root, "main");
+    assert_eq!(code2, Some(1), "27 -> 29 increase must fail gate: {report2}");
+    assert_eq!(report2["gate"]["status"], "failed");
+    let policy_cc2 = report2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule_id"] == "js/cognitive-complexity" && f["file"] == "src/policy.js")
+        .expect("policy complexity finding present");
+    assert_eq!(policy_cc2["is_new"], true);
+    assert!(policy_cc2["message"].as_str().unwrap().contains("from 29 to"));
+
+    // Test 3: Adding a brand new 18-complexity function in an existing file =>
+    // is_new == true, gate FAILED.
+    git(root, &["checkout", "-b", "test-3-new-fn", "main"]);
+    let with_new_fn = format!("{COMPLEX_NAMED_BASE}{COMPLEX_NEW_FN}");
+    fs::write(root.join("src/policy.js"), &with_new_fn).unwrap();
+    git(root, &["add", "src/policy.js"]);
+    git(root, &["commit", "-m", "add new 18-complexity function"]);
+
+    let (code3, report3) = run_oxgate_json(root, "main");
+    assert_eq!(code3, Some(1), "brand new 18-complexity function must fail gate: {report3}");
+    assert_eq!(report3["gate"]["status"], "failed");
+    let new_cc3: Vec<&serde_json::Value> = report3["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "js/cognitive-complexity" && f["is_new"] == true)
+        .collect();
+    assert_eq!(new_cc3.len(), 1, "only addedComplex should be new: {new_cc3:?}");
+    assert!(new_cc3[0]["message"].as_str().unwrap().contains("'addedComplex'"));
+    assert!(new_cc3[0]["message"].as_str().unwrap().contains("from 18 to"));
+
+    // Test 4: Editing a line inside a pre-existing 19-complexity `<anonymous>` callback (19 -> 19)
+    // => is_new == false, gate PASSED.
+    git(root, &["checkout", "-b", "test-4-anon-same", "main"]);
+    let edited_anon = COMPLEX_ANON_BASE.replace("n += 3;", "n += 4;");
+    fs::write(root.join("src/callbacks.js"), &edited_anon).unwrap();
+    git(root, &["add", "src/callbacks.js"]);
+    git(root, &["commit", "-m", "edit line inside anonymous callback"]);
+
+    let (code4, report4) = run_oxgate_json(root, "main");
+    assert_eq!(code4, Some(0), "19 -> 19 anonymous callback edit should pass gate: {report4}");
+    assert_eq!(report4["gate"]["status"], "passed");
+    let anon_findings: Vec<&serde_json::Value> = report4["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule_id"] == "js/cognitive-complexity" && f["file"] == "src/callbacks.js")
+        .collect();
+    assert!(
+        anon_findings.iter().any(|f| f["message"].as_str().unwrap().contains("'<anonymous>'")
+            && f["message"].as_str().unwrap().contains("from 19 to")),
+        "expected 19-complexity anonymous finding: {anon_findings:?}"
+    );
+    assert!(anon_findings.iter().all(|f| f["is_new"] == false));
+}
+
+#[test]
+fn formatting_only_js_files_are_excluded_from_new_code_violations_and_duplication() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("oxgate.toml"),
+        "[gate]\nmin_new_lines_for_coverage = 1\nmin_new_lines_for_duplication = 1\n",
+    )
+    .unwrap();
+
+    // Base file has pre-existing `.sort()` (S2871) and duplicated code blocks (CPD).
+    let base_src = r"export function alpha(items, flag) {
+    const out =
+        flag ?
+            items
+                .slice()
+                .sort()
+                .map((x) => ({
+                    id: x.id,
+                    name: x.name,
+                    price: x.price,
+                    qty: x.qty,
+                    total: x.price * x.qty,
+                }))
+        :   [];
+    return out;
+}
+
+export function beta(items, flag) {
+    const out =
+        flag ?
+            items
+                .slice()
+                .sort()
+                .map((x) => ({
+                    id: x.id,
+                    name: x.name,
+                    price: x.price,
+                    qty: x.qty,
+                    total: x.price * x.qty,
+                }))
+        :   [];
+    return out;
+}
+";
+    fs::write(root.join("src/format-me.js"), base_src).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    // PR commit ONLY reformats ternaries, quotes, parens, and indentation.
+    git(root, &["checkout", "-b", "feat/oxfmt"]);
+    let reformatted_src = r"export function alpha(items, flag) {
+  const out = flag
+    ? (items
+        .slice()
+        .sort()
+        .map(x => ({
+          id: x.id,
+          name: x.name,
+          price: x.price,
+          qty: x.qty,
+          total: x.price * x.qty
+        })))
+    : []
+  return out
+}
+
+export function beta(items, flag) {
+  const out = flag
+    ? (items
+        .slice()
+        .sort()
+        .map(x => ({
+          id: x.id,
+          name: x.name,
+          price: x.price,
+          qty: x.qty,
+          total: x.price * x.qty
+        })))
+    : []
+  return out
+}
+";
+    fs::write(root.join("src/format-me.js"), reformatted_src).unwrap();
+    git(root, &["add", "src/format-me.js"]);
+    git(root, &["commit", "-m", "reformat with oxfmt"]);
+
+    let (code, report) = run_oxgate_json(root, "main");
+    assert_eq!(code, Some(0), "pure formatting PR must pass gate: {report}");
+    assert_eq!(report["gate"]["status"], "passed");
+    assert_eq!(report["duplication"]["new_lines"], 0);
+    assert_eq!(report["duplication"]["new_duplicated_lines"], 0);
+    assert!(
+        report["findings"].as_array().unwrap().iter().all(|f| f["is_new"] == false),
+        "no findings should be marked new on formatting-only file: {}",
+        report["findings"]
+    );
+}

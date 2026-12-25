@@ -23,25 +23,43 @@ use oxc_span::Span as OxcSpan;
 #[derive(Debug, Clone)]
 pub struct FunctionComplexity {
     pub name: String,
-    pub span: OxcSpan,
+    pub header_span: OxcSpan,
+    pub body_span: OxcSpan,
     pub score: u32,
 }
 
 /// Compute Cognitive Complexity for every top-level (and class-method / object-method)
 /// function in a program, matching SonarJS S3776 semantics.
 pub fn compute_program_complexity(program: &Program<'_>) -> Vec<FunctionComplexity> {
-    let mut finder = TopLevelFinder { results: Vec::new(), current_var_name: None };
+    let mut finder =
+        TopLevelFinder { source: program.source_text, results: Vec::new(), current_var_name: None };
     finder.visit_program(program);
     finder.results
 }
 
-struct TopLevelFinder {
+fn first_line_span(source: &str, span: OxcSpan) -> OxcSpan {
+    let start = (span.start as usize).min(source.len());
+    let end = (span.end as usize).min(source.len());
+    let slice = &source[start..end];
+    let rel_end =
+        slice.find('\n').map_or(slice.len(), |nl| slice[..nl].trim_end_matches('\r').len());
+    OxcSpan::new(span.start, span.start.saturating_add(rel_end as u32))
+}
+
+struct TopLevelFinder<'a> {
+    source: &'a str,
     results: Vec<FunctionComplexity>,
     current_var_name: Option<String>,
 }
 
-impl TopLevelFinder {
-    fn measure_fn(&mut self, name: String, span: OxcSpan, f: &Function<'_>) {
+impl TopLevelFinder<'_> {
+    fn measure_fn(
+        &mut self,
+        name: String,
+        header_span: OxcSpan,
+        body_span: OxcSpan,
+        f: &Function<'_>,
+    ) {
         if f.body.is_none() {
             return;
         }
@@ -53,21 +71,27 @@ impl TopLevelFinder {
         if let Some(ref body) = f.body {
             calc.visit_function_body(body);
         }
-        self.results.push(FunctionComplexity { name, span, score: calc.score });
+        self.results.push(FunctionComplexity { name, header_span, body_span, score: calc.score });
     }
 
-    fn measure_arrow(&mut self, name: String, span: OxcSpan, a: &ArrowFunctionExpression<'_>) {
+    fn measure_arrow(
+        &mut self,
+        name: String,
+        header_span: OxcSpan,
+        body_span: OxcSpan,
+        a: &ArrowFunctionExpression<'_>,
+    ) {
         let mut calc = ComplexityCalc {
             score: 0,
             nesting: 0,
             fn_name: if name == "<anonymous>" { None } else { Some(name.clone()) },
         };
         calc.visit_arrow_function_body(&a.body);
-        self.results.push(FunctionComplexity { name, span, score: calc.score });
+        self.results.push(FunctionComplexity { name, header_span, body_span, score: calc.score });
     }
 }
 
-impl<'a> Visit<'a> for TopLevelFinder {
+impl<'a> Visit<'a> for TopLevelFinder<'a> {
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
         let prev = self.current_var_name.take();
         if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &decl.id {
@@ -84,13 +108,16 @@ impl<'a> Visit<'a> for TopLevelFinder {
             .map(|id| id.name.to_string())
             .or_else(|| self.current_var_name.clone())
             .unwrap_or_else(|| "<anonymous>".to_string());
-        self.measure_fn(name, func.span, func);
+        let header_span =
+            func.id.as_ref().map_or_else(|| first_line_span(self.source, func.span), |id| id.span);
+        self.measure_fn(name, header_span, func.span, func);
         // Do not recurse: nested functions are folded into their enclosing function's S3776 score.
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         let name = self.current_var_name.clone().unwrap_or_else(|| "<anonymous>".to_string());
-        self.measure_arrow(name, arrow.span, arrow);
+        let header_span = first_line_span(self.source, arrow.span);
+        self.measure_arrow(name, header_span, arrow.span, arrow);
         // Do not recurse into nested arrows (accounted for in parent score).
     }
 }

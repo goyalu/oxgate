@@ -1,7 +1,8 @@
 use crate::model::normalize_rel_path;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -58,6 +59,10 @@ impl NewCodeMap {
         for ln in start..start.saturating_add(count) {
             entry.insert(ln);
         }
+    }
+
+    pub fn remove_file(&mut self, rel_path: &str) {
+        self.files.remove(rel_path);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &FxHashSet<u32>)> {
@@ -143,6 +148,142 @@ pub fn git_new_code(repo_root: &Path, base_ref: &str) -> Result<NewCodeMap, Diff
     Ok(parse_unified_diff(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Resolve `base_ref` to a concrete git commit SHA suitable for reading base-tree blobs.
+///
+/// Prefers `git merge-base <base_ref> HEAD` (matching `<base_ref>...HEAD` PR diffs) and falls
+/// back to `git rev-parse --verify <base_ref>` for shallow clones without a shared merge-base.
+pub fn resolve_git_base(repo_root: &Path, base_ref: &str) -> Option<String> {
+    let root = repo_root.to_string_lossy();
+    let merge_base =
+        Command::new("git").args(["-C", &root, "merge-base", base_ref, "HEAD"]).output().ok()?;
+    if merge_base.status.success() {
+        let rev = String::from_utf8_lossy(&merge_base.stdout).trim().to_string();
+        if !rev.is_empty() {
+            return Some(rev);
+        }
+    }
+
+    let rev_parse =
+        Command::new("git").args(["-C", &root, "rev-parse", "--verify", base_ref]).output().ok()?;
+    if rev_parse.status.success() {
+        let rev = String::from_utf8_lossy(&rev_parse.stdout).trim().to_string();
+        if !rev.is_empty() {
+            return Some(rev);
+        }
+    }
+    None
+}
+
+/// Read the UTF-8 contents of `rel_path` at git revision `rev`, returning `None` if the file did
+/// not exist at `rev` (e.g., a newly added file) or is unavailable.
+pub fn git_show_file(repo_root: &Path, rev: &str, rel_path: &str) -> Option<String> {
+    let rel = normalize_rel_path(rel_path);
+    let spec = format!("{rev}:{rel}");
+    let out = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "show", &spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Read multiple files at git revision `rev` in a single `git cat-file --batch` invocation.
+///
+/// Missing or non-UTF-8 files are omitted from the returned map.
+pub fn git_show_files(
+    repo_root: &Path,
+    rev: &str,
+    rel_paths: &[String],
+) -> FxHashMap<String, String> {
+    let mut results = FxHashMap::default();
+    if rel_paths.is_empty() {
+        return results;
+    }
+
+    let normalized: Vec<(String, String)> = rel_paths
+        .iter()
+        .filter(|p| !p.contains('\n') && !p.contains('\r'))
+        .map(|orig| (orig.clone(), normalize_rel_path(orig)))
+        .collect();
+    if normalized.is_empty() {
+        return results;
+    }
+
+    let Ok(mut child) = Command::new("git")
+        .args(["-C", &repo_root.to_string_lossy(), "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return results;
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.wait();
+        return results;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.wait();
+        return results;
+    };
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (_, rel) in &normalized {
+                if writeln!(stdin, "{rev}:{rel}").is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+        });
+
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        for (orig, _) in &normalized {
+            header.clear();
+            let Ok(n) = reader.read_line(&mut header) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.ends_with(" missing") {
+                continue;
+            }
+            let mut parts = trimmed.split_ascii_whitespace();
+            let (_oid, Some(kind), Some(size_s), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                break;
+            };
+            let Ok(size) = size_s.parse::<usize>() else {
+                break;
+            };
+            let mut buf = vec![0u8; size];
+            if reader.read_exact(&mut buf).is_err() {
+                break;
+            }
+            let mut trailing = [0u8; 1];
+            if reader.read_exact(&mut trailing).is_err() {
+                break;
+            }
+            if kind == "blob"
+                && let Ok(text) = String::from_utf8(buf)
+            {
+                results.insert(orig.clone(), text);
+            }
+        }
+    });
+
+    let _ = child.wait();
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,10 +365,23 @@ diff --git a/deleted.js b/deleted.js
         let map_origin = git_new_code(&work, "origin/main").unwrap();
         assert!(map_origin.is_new_line("a.js", 2));
         assert!(!map_origin.is_new_line("a.js", 1));
+        let base_origin = resolve_git_base(&work, "origin/main").expect("resolve origin/main");
+        assert_eq!(git_show_file(&work, &base_origin, "a.js").as_deref(), Some("const x = 1;\n"));
+        assert_eq!(git_show_file(&work, &base_origin, "nonexistent.js"), None);
+        let batch = git_show_files(
+            &work,
+            &base_origin,
+            &["a.js".to_string(), "nonexistent.js".to_string()],
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.get("a.js").map(String::as_str), Some("const x = 1;\n"));
 
         // 2. HEAD^1
         let map_parent = git_new_code(&work, "HEAD^1").unwrap();
         assert!(map_parent.is_new_line("a.js", 2));
+        let base_parent = resolve_git_base(&work, "HEAD^1").expect("resolve HEAD^1");
+        assert_eq!(base_parent, base_origin);
+        assert_eq!(git_show_file(&work, &base_parent, "a.js").as_deref(), Some("const x = 1;\n"));
 
         // 3. Shallow clone where origin/main and HEAD have no common merge-base (forces `..HEAD` fallback)
         run_git(&work, &["push", "origin", "feat/x"]);
@@ -245,5 +399,10 @@ diff --git a/deleted.js b/deleted.js
         run_git(&shallow, &["fetch", "--depth=1", "origin", "main:refs/remotes/origin/main"]);
         let map_shallow = git_new_code(&shallow, "origin/main").unwrap();
         assert!(map_shallow.is_new_line("a.js", 2));
+        let base_shallow = resolve_git_base(&shallow, "origin/main").expect("resolve shallow base");
+        assert_eq!(
+            git_show_file(&shallow, &base_shallow, "a.js").as_deref(),
+            Some("const x = 1;\n")
+        );
     }
 }
