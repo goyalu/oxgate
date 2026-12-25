@@ -6,9 +6,9 @@ branding:
 
 inputs:
   version:
-    description: 'Pinned oxgate release tag to download (e.g. v0.1.1) or "latest"'
+    description: 'Pinned oxgate release tag to download (e.g. v0.1.2) or "latest"'
     required: false
-    default: 'v0.1.1'
+    default: 'v0.1.2'
   install-only:
     description: 'Only install and cache the oxgate binary on PATH without running `oxgate check`'
     required: false

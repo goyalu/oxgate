@@ -66,7 +66,7 @@ Prebuilt binaries are published on [GitHub Releases](https://github.com/goyalu/o
 - `aarch64-apple-darwin` (Apple Silicon macOS)
 
 ```bash
-VERSION=v0.1.1
+VERSION=v0.1.2
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl / aarch64-apple-darwin
 curl -fsSLO "https://github.com/goyalu/oxgate/releases/download/${VERSION}/oxgate-${VERSION}-${TARGET}.tar.gz"
 curl -fsSLO "https://github.com/goyalu/oxgate/releases/download/${VERSION}/SHA256SUMS.txt"
@@ -89,7 +89,10 @@ cargo install --git https://github.com/goyalu/oxgate oxgate-cli
 # 1. Quality Gate check against origin/main
 oxgate check . --base origin/main
 
-# 2. Scope check to specific packages (works with or without sonar-project.properties)
+# 2. Instant pre-commit check on staged git index blobs (auto-scoped, ignores unstaged edits)
+oxgate check . --staged
+
+# 3. Scope check to specific packages (works with or without sonar-project.properties)
 oxgate check . --base origin/main -p pkg-a -p @scope/pkg-b --json-out report.json
 
 # 3. Fold oxlint's rules into the same New-Code Quality Gate
@@ -191,18 +194,18 @@ Map your `knip.config.js` fields directly into `[deps]` in `oxgate.toml`:
 ### Run Quality Gate directly
 
 ```yaml
-- uses: goyalu/oxgate/action@v0.1.1
+- uses: goyalu/oxgate/action@v0.1.2
   with:
-    version: v0.1.1
+    version: v0.1.2
     base-ref: origin/${{ github.base_ref }}
 ```
 
 ### Install-only mode (for custom `oxgate check` + `oxgate deps` steps)
 
 ```yaml
-- uses: goyalu/oxgate/action@v0.1.1
+- uses: goyalu/oxgate/action@v0.1.2
   with:
-    version: v0.1.1
+    version: v0.1.2
     install-only: 'true'
 
 - run: oxgate check . --base origin/${{ github.base_ref }} --markdown-out oxgate-comment.md

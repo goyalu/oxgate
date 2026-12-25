@@ -1,5 +1,5 @@
 use crate::model::{normalize_rel_path, rel_path_from};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -233,6 +233,10 @@ pub struct WorkspaceDepsConfig {
 }
 
 impl Config {
+    pub fn parse_str(content: &str, path: PathBuf) -> Result<Self, ConfigError> {
+        toml::from_str(content).map_err(|source| ConfigError::Toml { path, source })
+    }
+
     pub fn load_or_default(repo_root: &Path, explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let candidate = explicit.map_or_else(|| repo_root.join("oxgate.toml"), Path::to_path_buf);
         if !candidate.exists() {
@@ -240,7 +244,7 @@ impl Config {
         }
         let content = fs::read_to_string(&candidate)
             .map_err(|source| ConfigError::Io { path: candidate.clone(), source })?;
-        toml::from_str(&content).map_err(|source| ConfigError::Toml { path: candidate, source })
+        Self::parse_str(&content, candidate)
     }
 
     pub fn build_globset(patterns: &[String]) -> Result<GlobSet, ConfigError> {
@@ -381,9 +385,8 @@ fn scope_glob(pkg_root: &str, pattern: &str) -> String {
     }
 }
 
-fn read_package_json_name(dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(dir.join("package.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+fn parse_package_json_name(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
     val.get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
@@ -391,29 +394,28 @@ fn read_package_json_name(dir: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub fn unit_from_dir(repo_root: &Path, dir: &Path, sonar_compat: bool) -> WorkspaceUnit {
-    let rel = rel_path_from(repo_root, dir);
-    let dir_name = if rel.is_empty() {
-        repo_root.file_name().and_then(|n| n.to_str()).unwrap_or("root").to_string()
-    } else {
-        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&rel).to_string()
-    };
+fn read_package_json_name(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("package.json")).ok()?;
+    parse_package_json_name(&raw)
+}
 
-    let package_name = read_package_json_name(dir);
-    let sonar_path = dir.join("sonar-project.properties");
-    let (props, has_sonar) = if sonar_compat && sonar_path.exists() {
-        (SonarProperties::from_file(&sonar_path).unwrap_or_default(), true)
-    } else {
-        (SonarProperties::default(), false)
-    };
-
+fn build_workspace_unit(
+    rel: String,
+    dir_name: String,
+    package_name: Option<String>,
+    props: SonarProperties,
+    has_sonar: bool,
+    has_src_dir: bool,
+    has_lib_dir: bool,
+) -> WorkspaceUnit {
     let name = props.project_key.unwrap_or_else(|| dir_name.clone());
     let sources = if props.sources.is_empty() {
         let mut detected = Vec::new();
-        for cand in ["src", "lib"] {
-            if dir.join(cand).is_dir() {
-                detected.push(cand.to_string());
-            }
+        if has_src_dir {
+            detected.push("src".to_string());
+        }
+        if has_lib_dir {
+            detected.push("lib".to_string());
         }
         if detected.is_empty() { vec![".".to_string()] } else { detected }
     } else {
@@ -453,12 +455,74 @@ pub fn unit_from_dir(repo_root: &Path, dir: &Path, sonar_compat: bool) -> Worksp
     }
 }
 
-/// Extract workspace glob patterns from root `package.json` (`workspaces`) and `pnpm-workspace.yaml`.
-pub fn read_workspace_globs(repo_root: &Path) -> Vec<String> {
+pub fn unit_from_dir(repo_root: &Path, dir: &Path, sonar_compat: bool) -> WorkspaceUnit {
+    let rel = rel_path_from(repo_root, dir);
+    let dir_name = if rel.is_empty() {
+        repo_root.file_name().and_then(|n| n.to_str()).unwrap_or("root").to_string()
+    } else {
+        dir.file_name().and_then(|n| n.to_str()).unwrap_or(&rel).to_string()
+    };
+
+    let package_name = read_package_json_name(dir);
+    let sonar_path = dir.join("sonar-project.properties");
+    let (props, has_sonar) = if sonar_compat && sonar_path.exists() {
+        (SonarProperties::from_file(&sonar_path).unwrap_or_default(), true)
+    } else {
+        (SonarProperties::default(), false)
+    };
+
+    build_workspace_unit(
+        rel,
+        dir_name,
+        package_name,
+        props,
+        has_sonar,
+        dir.join("src").is_dir(),
+        dir.join("lib").is_dir(),
+    )
+}
+
+/// Construct a `WorkspaceUnit` purely from git-index paths and fetched index blobs (no disk reads).
+pub fn unit_from_index<S: std::hash::BuildHasher>(
+    repo_root: &Path,
+    ws_root: &str,
+    indexed_paths: &[String],
+    index_blobs: &std::collections::HashMap<String, String, S>,
+    sonar_compat: bool,
+) -> WorkspaceUnit {
+    let rel = normalize_rel_path(ws_root).trim_end_matches('/').to_string();
+    let dir_name = if rel.is_empty() {
+        repo_root.file_name().and_then(|n| n.to_str()).unwrap_or("root").to_string()
+    } else {
+        rel.rsplit('/').next().unwrap_or(&rel).to_string()
+    };
+
+    let join_rel = |file: &str| {
+        if rel.is_empty() { file.to_string() } else { format!("{rel}/{file}") }
+    };
+    let package_name =
+        index_blobs.get(&join_rel("package.json")).and_then(|raw| parse_package_json_name(raw));
+    let (props, has_sonar) =
+        if sonar_compat && let Some(raw) = index_blobs.get(&join_rel("sonar-project.properties")) {
+            (SonarProperties::parse_str(raw), true)
+        } else {
+            (SonarProperties::default(), false)
+        };
+
+    let src_prefix = join_rel("src/");
+    let lib_prefix = join_rel("lib/");
+    let has_src = indexed_paths.iter().any(|p| p.starts_with(&src_prefix));
+    let has_lib = indexed_paths.iter().any(|p| p.starts_with(&lib_prefix));
+
+    build_workspace_unit(rel, dir_name, package_name, props, has_sonar, has_src, has_lib)
+}
+
+/// Extract workspace glob patterns from in-memory `package.json` and `pnpm-workspace.yaml` contents.
+fn parse_workspace_globs(pkg_json: Option<&str>, pnpm_yaml: Option<&str>) -> Vec<String> {
     let mut patterns = Vec::new();
 
-    if let Ok(raw) = fs::read_to_string(repo_root.join("package.json"))
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    if let Some(raw) = pkg_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
         && let Some(ws) = val.get("workspaces")
     {
         let arr =
@@ -475,7 +539,7 @@ pub fn read_workspace_globs(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(repo_root.join("pnpm-workspace.yaml")) {
+    if let Some(raw) = pnpm_yaml {
         let mut in_packages = false;
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -498,6 +562,84 @@ pub fn read_workspace_globs(repo_root: &Path) -> Vec<String> {
     patterns
 }
 
+fn compile_workspace_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|g| g.compile_matcher())
+}
+
+/// Discover workspace root directories purely from git-index paths and root manifest blobs.
+pub fn discover_workspace_roots_from_index(
+    indexed_paths: &[String],
+    root_pkg_json: Option<&str>,
+    root_pnpm_yaml: Option<&str>,
+) -> Vec<String> {
+    // Any non-root directory containing a package.json or sonar-project.properties in the index.
+    let mut candidate_dirs: FxHashSet<String> = FxHashSet::default();
+    for p in indexed_paths {
+        if let Some(dir) =
+            p.strip_suffix("/package.json").or_else(|| p.strip_suffix("/sonar-project.properties"))
+            && !dir.is_empty()
+        {
+            candidate_dirs.insert(dir.to_string());
+        }
+    }
+
+    let patterns = parse_workspace_globs(root_pkg_json, root_pnpm_yaml);
+    let mut include_globs = Vec::new();
+    let mut exclude_globs = Vec::new();
+    let mut direct_dirs: FxHashSet<String> = FxHashSet::default();
+
+    for raw in &patterns {
+        let trimmed = raw.trim();
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let clean = normalize_rel_path(neg).trim_end_matches('/').to_string();
+            if let Some(m) = compile_workspace_glob(&clean) {
+                exclude_globs.push(m);
+            }
+            continue;
+        }
+        let clean = normalize_rel_path(trimmed).trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if !clean.contains(['*', '?', '[']) {
+            direct_dirs.insert(clean);
+        } else if let Some(m) = compile_workspace_glob(&clean) {
+            include_globs.push(m);
+        }
+    }
+
+    let mut matched: FxHashSet<String> = FxHashSet::default();
+    for dir in &candidate_dirs {
+        let is_excluded = exclude_globs.iter().any(|ex| ex.is_match(dir));
+        if !is_excluded
+            && (direct_dirs.contains(dir) || include_globs.iter().any(|inc| inc.is_match(dir)))
+        {
+            matched.insert(dir.clone());
+        }
+        // Always include standard monorepo first-level workspace dirs (packages/*, apps/*, services/*).
+        if let Some((parent, rest)) = dir.split_once('/')
+            && matches!(parent, "packages" | "apps" | "services")
+            && !rest.contains('/')
+        {
+            matched.insert(dir.clone());
+        }
+    }
+
+    if matched.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out: Vec<String> = matched.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// Extract workspace glob patterns from root `package.json` (`workspaces`) and `pnpm-workspace.yaml`.
+pub fn read_workspace_globs(repo_root: &Path) -> Vec<String> {
+    let pkg_json = fs::read_to_string(repo_root.join("package.json")).ok();
+    let pnpm_yaml = fs::read_to_string(repo_root.join("pnpm-workspace.yaml")).ok();
+    parse_workspace_globs(pkg_json.as_deref(), pnpm_yaml.as_deref())
+}
+
 /// Expand workspace glob patterns (e.g. `packages/*`, `apps/*`, `!packages/excluded`) into concrete directories.
 pub fn expand_workspace_globs(repo_root: &Path, patterns: &[String]) -> Vec<PathBuf> {
     let mut include_globs = Vec::new();
@@ -508,8 +650,8 @@ pub fn expand_workspace_globs(repo_root: &Path, patterns: &[String]) -> Vec<Path
         let trimmed = raw.trim();
         if let Some(neg) = trimmed.strip_prefix('!') {
             let clean = normalize_rel_path(neg).trim_end_matches('/').to_string();
-            if let Ok(g) = Glob::new(&clean) {
-                exclude_globs.push(g.compile_matcher());
+            if let Some(m) = compile_workspace_glob(&clean) {
+                exclude_globs.push(m);
             }
             continue;
         }
@@ -522,8 +664,8 @@ pub fn expand_workspace_globs(repo_root: &Path, patterns: &[String]) -> Vec<Path
             if cand.is_dir() {
                 direct_dirs.push((clean, cand));
             }
-        } else if let Ok(g) = Glob::new(&clean) {
-            include_globs.push((clean, g.compile_matcher()));
+        } else if let Some(m) = compile_workspace_glob(&clean) {
+            include_globs.push((clean, m));
         }
     }
 
@@ -644,5 +786,44 @@ sonar.javascript.lcov.reportPaths=./coverage/lcov.info
         );
         assert_eq!(props.exclusions, vec!["vendor/**", "dist/**"]);
         assert_eq!(props.lcov_report_paths, vec!["coverage/lcov.info"]);
+    }
+
+    #[test]
+    fn index_workspace_discovery_does_not_treat_nested_fixture_manifests_as_workspaces() {
+        let indexed = vec![
+            "package.json".to_string(),
+            "packages/a/package.json".to_string(),
+            "packages/a/src/index.js".to_string(),
+            "packages/a/fixtures/example/package.json".to_string(),
+            "packages/a/fixtures/example/index.js".to_string(),
+        ];
+        let roots = discover_workspace_roots_from_index(
+            &indexed,
+            Some(r#"{"workspaces": ["packages/*"]}"#),
+            None,
+        );
+        assert_eq!(roots, vec!["packages/a"]);
+    }
+
+    #[test]
+    fn disk_and_index_workspace_discovery_agree_on_nested_globs_and_exclusions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let root_pkg = r#"{"workspaces": ["components/**", "!components/*"]}"#;
+        fs::write(root.join("package.json"), root_pkg).unwrap();
+        for dir in ["components/direct", "components/group/app"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("package.json"), r#"{"name": "x"}"#).unwrap();
+        }
+        let disk_roots: Vec<String> =
+            discover_workspaces(root, true).into_iter().map(|w| w.root).collect();
+        let indexed = vec![
+            "package.json".to_string(),
+            "components/direct/package.json".to_string(),
+            "components/group/app/package.json".to_string(),
+        ];
+        let index_roots = discover_workspace_roots_from_index(&indexed, Some(root_pkg), None);
+        assert_eq!(disk_roots, vec!["components/group/app"]);
+        assert_eq!(index_roots, disk_roots);
     }
 }

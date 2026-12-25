@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -23,14 +23,14 @@ categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal crates
-oxgate-core = { path = "crates/oxgate-core", version = "0.1.1" }
-oxgate-js = { path = "crates/oxgate-js", version = "0.1.1" }
-oxgate-coverage = { path = "crates/oxgate-coverage", version = "0.1.1" }
-oxgate-cpd = { path = "crates/oxgate-cpd", version = "0.1.1" }
-oxgate-secrets = { path = "crates/oxgate-secrets", version = "0.1.1" }
-oxgate-sarif = { path = "crates/oxgate-sarif", version = "0.1.1" }
-oxgate-deps = { path = "crates/oxgate-deps", version = "0.1.1" }
-oxgate-reporters = { path = "crates/oxgate-reporters", version = "0.1.1" }
+oxgate-core = { path = "crates/oxgate-core", version = "0.1.2" }
+oxgate-js = { path = "crates/oxgate-js", version = "0.1.2" }
+oxgate-coverage = { path = "crates/oxgate-coverage", version = "0.1.2" }
+oxgate-cpd = { path = "crates/oxgate-cpd", version = "0.1.2" }
+oxgate-secrets = { path = "crates/oxgate-secrets", version = "0.1.2" }
+oxgate-sarif = { path = "crates/oxgate-sarif", version = "0.1.2" }
+oxgate-deps = { path = "crates/oxgate-deps", version = "0.1.2" }
+oxgate-reporters = { path = "crates/oxgate-reporters", version = "0.1.2" }
 
 # Oxc JS/TS compiler stack (VoidZero)
 oxc_allocator = "0.158.0"

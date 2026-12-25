@@ -55,6 +55,11 @@ enum Commands {
         #[arg(long, env = "OXGATE_BASE_REF")]
         base: Option<String>,
 
+        /// Check staged git index changes instead of committed history (for pre-commit hooks).
+        /// Diffs staged blobs against MERGE_HEAD during a merge, HEAD otherwise, or an explicit --base ref.
+        #[arg(long, conflicts_with = "run_oxlint")]
+        staged: bool,
+
         /// Path to oxgate.toml configuration file.
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -175,6 +180,7 @@ fn run() -> Result<ExitCode> {
         Commands::Check {
             path,
             base,
+            staged,
             config,
             packages,
             extra_lcov,
@@ -194,6 +200,7 @@ fn run() -> Result<ExitCode> {
                 repo_root: path,
                 config_path: config,
                 base_ref: base,
+                staged,
                 packages,
                 extra_lcov,
                 sarif_inputs,
