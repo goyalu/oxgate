@@ -9,6 +9,9 @@ description = "Zero-JVM oxgate → SonarQube 25.1 scanner-report protobuf bridge
 [dependencies]
 oxgate-core.workspace = true
 oxgate-coverage.workspace = true
+oxc_allocator.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
 anyhow.workspace = true
 prost.workspace = true
 rayon.workspace = true

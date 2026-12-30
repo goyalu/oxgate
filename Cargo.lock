@@ -1102,6 +1102,9 @@ name = "oxgate-sonar"
 version = "0.1.3"
 dependencies = [
  "anyhow",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
  "oxgate-core",
  "oxgate-coverage",
  "prost",

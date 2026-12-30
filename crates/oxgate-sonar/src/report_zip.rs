@@ -5,6 +5,9 @@ use crate::proto::{
     SoftwareQuality, StringValue, TextRange,
 };
 use anyhow::{Context, Result};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use oxgate_core::{Category, DuplicateBlock, Finding, Severity as OxSeverity};
 use oxgate_coverage::FileCoverage;
 use prost::Message;
@@ -67,88 +70,79 @@ pub fn language_for_path(path: &str) -> &'static str {
 }
 
 /// Compute `(ncloc_lines, comment_lines, ncloc_data)` for SonarQube.
-/// Handles mixed code/comment lines (e.g. `/* note */ const x = 1;`, `*/ const y = 2;`).
+/// Uses `oxc_parser` comment spans for JS/TS files so regex literals, multiline
+/// template literals, and `${...}` interpolations are classified exactly.
 /// `ncloc_data` format: `"1=1;2=1;4=1"` listing each 1-indexed non-comment code line.
-pub fn count_code_lines(source: &str) -> (i32, i32, String) {
-    let mut ncloc = 0i32;
-    let mut comments = 0i32;
-    let mut in_block_comment = false;
-    let mut in_template = false;
-    let mut ncloc_entries = Vec::new();
+pub fn count_code_lines(rel_path: &str, source: &str) -> (i32, i32, String) {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return (0, 0, String::new());
+    }
 
-    for (idx, raw) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        let mut has_code = false;
-        let mut has_comment = false;
-        let mut in_single = false;
-        let mut in_double = false;
+    if let Ok(source_type) = SourceType::from_path(rel_path) {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, source, source_type).parse();
+        if parsed.diagnostics.is_empty() || !parsed.program.body.is_empty() {
+            let mut has_comment = vec![false; lines.len()];
+            let mut stripped = source.as_bytes().to_vec();
+            let line_starts: Vec<usize> = std::iter::once(0)
+                .chain(
+                    source.bytes().enumerate().filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+                )
+                .collect();
 
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_block_comment {
-                has_comment = true;
-                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_single || in_double || in_template {
-                has_code = true;
-                if b == b'\\' {
-                    i += 2;
+            let line_of = |offset: usize| -> usize {
+                line_starts.partition_point(|&s| s <= offset).saturating_sub(1)
+            };
+
+            for comment in &parsed.program.comments {
+                let start = (comment.span.start as usize).min(stripped.len());
+                let end = (comment.span.end as usize).min(stripped.len());
+                if start >= end {
                     continue;
                 }
-                if (in_single && b == b'\'')
-                    || (in_double && b == b'"')
-                    || (in_template && b == b'`')
+                let start_line = line_of(start);
+                let end_line = line_of(end.saturating_sub(1));
+                for flag in has_comment
+                    .iter_mut()
+                    .take(end_line.min(lines.len().saturating_sub(1)) + 1)
+                    .skip(start_line)
                 {
-                    in_single = false;
-                    in_double = false;
-                    in_template = false;
+                    *flag = true;
                 }
-                i += 1;
-                continue;
+                for b in &mut stripped[start..end] {
+                    if *b != b'\n' && *b != b'\r' {
+                        *b = b' ';
+                    }
+                }
             }
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                has_comment = true;
-                break;
-            }
-            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                has_comment = true;
-                in_block_comment = true;
-                i += 2;
-                continue;
-            }
-            has_code = true;
-            if b == b'\'' {
-                in_single = true;
-            } else if b == b'"' {
-                in_double = true;
-            } else if b == b'`' {
-                in_template = true;
-            }
-            i += 1;
-        }
 
-        if has_comment {
-            comments += 1;
-        }
-        if has_code {
-            ncloc += 1;
-            ncloc_entries.push(format!("{line_no}=1"));
+            let mut ncloc = 0i32;
+            let mut comments = 0i32;
+            let mut ncloc_entries = Vec::new();
+            let stripped_str = std::str::from_utf8(&stripped).unwrap_or(source);
+            for (idx, raw) in stripped_str.lines().enumerate() {
+                if has_comment.get(idx).copied().unwrap_or(false) {
+                    comments += 1;
+                }
+                if !raw.trim().is_empty() {
+                    ncloc += 1;
+                    ncloc_entries.push(format!("{}=1", idx + 1));
+                }
+            }
+            return (ncloc, comments, ncloc_entries.join(";"));
         }
     }
 
-    (ncloc, comments, ncloc_entries.join(";"))
+    let mut ncloc = 0i32;
+    let mut ncloc_entries = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        if !raw.trim().is_empty() {
+            ncloc += 1;
+            ncloc_entries.push(format!("{}=1", idx + 1));
+        }
+    }
+    (ncloc, 0, ncloc_entries.join(";"))
 }
 
 fn encode_delimited_stream<M: Message>(items: &[M]) -> Vec<u8> {
@@ -407,7 +401,8 @@ pub fn build_report_zip_with_qprofiles(
 
             let mut measures = Vec::new();
             if !file.is_test {
-                let (ncloc, comments, ncloc_data) = count_code_lines(&file.source);
+                let (ncloc, comments, ncloc_data) =
+                    count_code_lines(&file.pkg_rel_path, &file.source);
                 measures.push(Measure {
                     metric_key: "ncloc".into(),
                     value: Some(MeasureValue::IntValue(IntValue {

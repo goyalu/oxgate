@@ -268,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn count_code_lines_handles_mixed_block_comments_and_code() {
+    fn count_code_lines_handles_mixed_block_comments_regex_and_templates() {
         let sample = "\
 /* single-line block */ const a = 1;
 /* start
@@ -276,14 +276,22 @@ mod tests {
    end */ const b = 2;
 const c = '/* not a comment */'; // trailing
 // pure comment
+const re = /`/;
+// comment after regex with backtick
 const tmpl = `hello
 /* still template text
+${
+  // comment inside interpolation
+  a + b
+}
 `;
 const after = 42;
 ";
-        let (ncloc, comments, ncloc_data) = report_zip::count_code_lines(sample);
-        assert_eq!(ncloc, 7);
-        assert_eq!(comments, 6);
-        assert_eq!(ncloc_data, "1=1;4=1;5=1;7=1;8=1;9=1;10=1");
+        let (ncloc, comments, ncloc_data) = report_zip::count_code_lines("sample.ts", sample);
+        // Code lines: 1,4,5,7,9,10,11,13,14,15,16 (11 lines)
+        // Comment lines: 1,2,3,4,5,6,8,12 (8 lines)
+        assert_eq!(ncloc, 11);
+        assert_eq!(comments, 8);
+        assert_eq!(ncloc_data, "1=1;4=1;5=1;7=1;9=1;10=1;11=1;13=1;14=1;15=1;16=1");
     }
 }
