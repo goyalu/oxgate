@@ -66,7 +66,8 @@ pub fn language_for_path(path: &str) -> &'static str {
     }
 }
 
-/// Compute `(ncloc_lines, comment_lines)` and `ncloc_data` string for SonarQube.
+/// Compute `(ncloc_lines, comment_lines, ncloc_data)` for SonarQube.
+/// Handles mixed code/comment lines (e.g. `/* note */ const x = 1;`, `*/ const y = 2;`).
 /// `ncloc_data` format: `"1=1;2=1;4=1"` listing each 1-indexed non-comment code line.
 pub fn count_code_lines(source: &str) -> (i32, i32, String) {
     let mut ncloc = 0i32;
@@ -76,30 +77,75 @@ pub fn count_code_lines(source: &str) -> (i32, i32, String) {
 
     for (idx, raw) in source.lines().enumerate() {
         let line_no = idx + 1;
-        let t = raw.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if in_block_comment {
-            comments += 1;
-            if t.contains("*/") {
-                in_block_comment = false;
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut has_code = false;
+        let mut has_comment = false;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_template = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                has_comment = true;
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
             }
-            continue;
-        }
-        if t.starts_with("//") {
-            comments += 1;
-            continue;
-        }
-        if t.starts_with("/*") {
-            comments += 1;
-            if !t.contains("*/") {
+            if in_single || in_double || in_template {
+                has_code = true;
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if (in_single && b == b'\'')
+                    || (in_double && b == b'"')
+                    || (in_template && b == b'`')
+                {
+                    in_single = false;
+                    in_double = false;
+                    in_template = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                has_comment = true;
+                break;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                has_comment = true;
                 in_block_comment = true;
+                i += 2;
+                continue;
             }
-            continue;
+            has_code = true;
+            if b == b'\'' {
+                in_single = true;
+            } else if b == b'"' {
+                in_double = true;
+            } else if b == b'`' {
+                in_template = true;
+            }
+            i += 1;
         }
-        ncloc += 1;
-        ncloc_entries.push(format!("{line_no}=1"));
+
+        if has_comment {
+            comments += 1;
+        }
+        if has_code {
+            ncloc += 1;
+            ncloc_entries.push(format!("{line_no}=1"));
+        }
     }
 
     (ncloc, comments, ncloc_entries.join(";"))

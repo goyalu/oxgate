@@ -266,4 +266,20 @@ mod tests {
         let src = String::from_utf8(read_zip_entry(&mut zip, "source-2.txt")).expect("utf8");
         assert!(src.contains("export function foo"));
     }
+
+    #[test]
+    fn count_code_lines_handles_mixed_block_comments_and_code() {
+        let sample = "\
+/* single-line block */ const a = 1;
+/* start
+   middle
+   end */ const b = 2;
+const c = '/* not a comment */'; // trailing
+// pure comment
+";
+        let (ncloc, comments, ncloc_data) = report_zip::count_code_lines(sample);
+        assert_eq!(ncloc, 3);
+        assert_eq!(comments, 6);
+        assert_eq!(ncloc_data, "1=1;4=1;5=1");
+    }
 }

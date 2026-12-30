@@ -85,6 +85,11 @@ pub fn run_check_with_sonar(
             "--staged cannot be combined with --run-oxlint because oxlint inspects working-tree files rather than the git index"
         );
     }
+    if opts.staged && sonar_opts.is_some() {
+        anyhow::bail!(
+            "--staged cannot be combined with --sonar-url or --sonar-dump-zip because SonarQube treats each report as a full project analysis"
+        );
+    }
     let repo_root = fs::canonicalize(&opts.repo_root).unwrap_or_else(|_| opts.repo_root.clone());
 
     let (mut new_code, resolved_base, display_base): (
@@ -756,7 +761,11 @@ pub fn run_check_with_sonar(
                         } else {
                             sf.rel_path.strip_prefix(&prefix).unwrap_or(&sf.rel_path).to_string()
                         };
-                        let coverage = coverage_data.files.get(&sf.rel_path).cloned();
+                        let coverage = if cov_exclude_globs.is_match(&sf.rel_path) {
+                            None
+                        } else {
+                            coverage_data.files.get(&sf.rel_path).cloned()
+                        };
                         SonarFileInput {
                             repo_rel_path: sf.rel_path,
                             pkg_rel_path: pkg_rel,
