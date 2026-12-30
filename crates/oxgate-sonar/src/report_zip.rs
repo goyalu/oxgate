@@ -60,7 +60,7 @@ pub fn language_for_path(path: &str) -> &'static str {
         "ts" | "mts" | "cts" | "tsx" => "ts",
         "svelte" | "vue" | "html" | "htm" => "web",
         "css" | "scss" | "less" => "css",
-        "json" => "json",
+        "json" | "jsonc" => "json",
         "yml" | "yaml" => "yaml",
         "py" => "py",
         "rs" => "rust",

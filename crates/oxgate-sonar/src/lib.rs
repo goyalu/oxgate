@@ -298,7 +298,7 @@ const after = 42;
     #[test]
     fn count_code_lines_fallback_handles_jsonc_and_broken_js() {
         let jsonc = "{\n  // comment\n  /* block */ \"a\": 1\n}\n";
-        let (ncloc, comments, data) = report_zip::count_code_lines("tsconfig.json", jsonc);
+        let (ncloc, comments, data) = report_zip::count_code_lines("wrangler.jsonc", jsonc);
         assert_eq!(ncloc, 3);
         assert_eq!(comments, 2);
         assert_eq!(data, "1=1;3=1;4=1");
