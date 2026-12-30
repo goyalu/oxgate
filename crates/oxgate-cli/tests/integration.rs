@@ -1337,3 +1337,81 @@ fn staged_mode_is_hermetic_against_deleted_siblings_unstaged_config_and_sarif_su
     assert_eq!(pkgs_nested.len(), 1);
     assert_eq!(pkgs_nested[0]["name"], "pkg-a");
 }
+
+#[test]
+fn sonar_dump_zip_rejects_staged_and_respects_coverage_exclusions() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-b", "main"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("coverage")).unwrap();
+    fs::write(root.join("package.json"), r#"{ "name": "sonar-cov-excl", "version": "1.0.0" }"#)
+        .unwrap();
+    fs::write(
+        root.join("sonar-project.properties"),
+        "sonar.projectKey=sonar-cov-excl\nsonar.sources=src\nsonar.coverage.exclusions=src/generated.js\nsonar.javascript.lcov.reportPaths=coverage/lcov.info\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/included.js"), "export function inc() {\n  return 1;\n}\n").unwrap();
+    fs::write(root.join("src/generated.js"), "export function gen() {\n  return 2;\n}\n").unwrap();
+    fs::write(
+        root.join("coverage/lcov.info"),
+        "SF:src/included.js\nDA:1,1\nDA:2,1\nend_of_record\nSF:src/generated.js\nDA:1,0\nDA:2,0\nend_of_record\n",
+    )
+    .unwrap();
+
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "base"]);
+
+    let bin = env!("CARGO_BIN_EXE_oxgate");
+    let zip_dir = root.join("zips");
+
+    // 1. `--staged` combined with `--sonar-dump-zip` must be rejected so partial trees cannot upload.
+    let staged_out = Command::new(bin)
+        .args([
+            "check",
+            root.to_str().unwrap(),
+            "--staged",
+            "--sonar-dump-zip",
+            zip_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run oxgate --staged --sonar-dump-zip");
+    assert_ne!(staged_out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&staged_out.stderr);
+    assert!(stderr.contains("--staged"), "expected --staged error, got: {stderr}");
+
+    // 2. Full scan ZIP must omit coverages-<ref>.pb for excluded src/generated.js and keep it for src/included.js.
+    let full_out = Command::new(bin)
+        .args([
+            "check",
+            root.to_str().unwrap(),
+            "--sonar-dump-zip",
+            zip_dir.to_str().unwrap(),
+            "--no-fail",
+        ])
+        .output()
+        .expect("run oxgate --sonar-dump-zip");
+    assert_eq!(
+        full_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+
+    let zip_bytes = fs::read(zip_dir.join("scanner-report-sonar-cov-excl.zip")).expect("read zip");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).expect("open zip");
+    let names: Vec<String> =
+        (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().to_string()).collect();
+
+    // Sorted pkg_rel_path: src/generated.js -> ref 2, src/included.js -> ref 3
+    assert!(
+        !names.iter().any(|n| n == "coverages-2.pb"),
+        "excluded src/generated.js must not emit coverages-2.pb: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "coverages-3.pb"),
+        "included src/included.js must emit coverages-3.pb: {names:?}"
+    );
+}

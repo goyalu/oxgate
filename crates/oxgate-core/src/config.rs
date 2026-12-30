@@ -268,6 +268,7 @@ impl Config {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonarProperties {
     pub project_key: Option<String>,
+    pub project_name: Option<String>,
     pub sources: Vec<String>,
     pub tests: Vec<String>,
     pub exclusions: Vec<String>,
@@ -316,6 +317,7 @@ impl SonarProperties {
 
         Self {
             project_key: raw_map.get("sonar.projectKey").cloned().filter(|s| !s.is_empty()),
+            project_name: raw_map.get("sonar.projectName").cloned().filter(|s| !s.is_empty()),
             sources: csv("sonar.sources"),
             tests: csv("sonar.tests"),
             exclusions: csv("sonar.exclusions"),
@@ -337,6 +339,9 @@ impl SonarProperties {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceUnit {
     pub name: String,
+    /// Human-readable display name from `sonar.projectName` (defaults to `name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     /// Directory basename (e.g. `carts-service`).
     #[serde(default)]
     pub dir_name: String,
@@ -409,6 +414,7 @@ fn build_workspace_unit(
     has_lib_dir: bool,
 ) -> WorkspaceUnit {
     let name = props.project_key.unwrap_or_else(|| dir_name.clone());
+    let project_name = props.project_name.or_else(|| Some(name.clone()));
     let sources = if props.sources.is_empty() {
         let mut detected = Vec::new();
         if has_src_dir {
@@ -442,6 +448,7 @@ fn build_workspace_unit(
 
     WorkspaceUnit {
         name,
+        project_name,
         dir_name,
         package_name,
         root: rel,

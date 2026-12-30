@@ -1,6 +1,6 @@
 mod engine;
 
-use crate::engine::{CheckOptions, run_check};
+use crate::engine::{CheckOptions, SonarCaptureOptions, run_check_with_sonar};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use oxgate_core::{Config, GateStatus, discover_workspaces};
@@ -12,9 +12,11 @@ use oxgate_js::all_rules;
 use oxgate_reporters::{
     render_github_annotations, render_github_pr_comment, render_json, render_sarif, render_terminal,
 };
+use oxgate_sonar::{SonarClientConfig, dump_report_zips, publish_packages};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,6 +43,53 @@ enum DepsOutputFormat {
     Terminal,
     Json,
     GithubAnnotations,
+}
+
+#[derive(Debug, clap::Args)]
+struct SonarCliArgs {
+    /// Publish scanner-report protobuf ZIP(s) asynchronously to a SonarQube server.
+    #[arg(long = "sonar-url", env = "OXGATE_SONAR_URL")]
+    url: Option<String>,
+
+    /// SonarQube authentication token (Bearer).
+    #[arg(long = "sonar-token", env = "SONAR_TOKEN")]
+    token: Option<String>,
+
+    /// Optional Cloudflare Access Client ID header for SonarQube.
+    #[arg(long = "sonar-cf-client-id", env = "SONAR_CF_ACCESS_CLIENT_ID")]
+    cf_client_id: Option<String>,
+
+    /// Optional Cloudflare Access Client Secret header for SonarQube.
+    #[arg(long = "sonar-cf-client-secret", env = "SONAR_CF_ACCESS_CLIENT_SECRET")]
+    cf_client_secret: Option<String>,
+
+    /// Optional branch name characteristic sent to SonarQube.
+    #[arg(long = "sonar-branch")]
+    branch: Option<String>,
+
+    /// Optional pull request key characteristic sent to SonarQube.
+    #[arg(long = "sonar-pr")]
+    pr: Option<String>,
+
+    /// Optional target branch name for pull request uploads.
+    #[arg(long = "sonar-pr-base")]
+    pr_base: Option<String>,
+
+    /// Override the SonarQube project key when scanning a single package.
+    #[arg(long = "sonar-project-key")]
+    project_key: Option<String>,
+
+    /// Wait for SonarQube Compute Engine task completion after submitting.
+    #[arg(long = "sonar-wait")]
+    wait: bool,
+
+    /// Treat SonarQube upload/CE errors as fatal (default: non-fatal warning).
+    #[arg(long = "sonar-strict")]
+    strict: bool,
+
+    /// Write generated SonarQube scanner-report ZIP(s) to this directory.
+    #[arg(long = "sonar-dump-zip")]
+    dump_zip: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,6 +164,9 @@ enum Commands {
         /// Exit 0 even if the Quality Gate fails (shadow / report-only mode).
         #[arg(long)]
         no_fail: bool,
+
+        #[command(flatten)]
+        sonar: Box<SonarCliArgs>,
     },
 
     /// Analyze unused/unlisted dependencies, unused files, and unused exports (fast Rust Knip replacement).
@@ -195,20 +247,84 @@ fn run() -> Result<ExitCode> {
             no_secrets,
             no_sonar_compat,
             no_fail,
+            sonar,
         } => {
-            let report = run_check(&CheckOptions {
-                repo_root: path,
-                config_path: config,
-                base_ref: base,
-                staged,
-                packages,
-                extra_lcov,
-                sarif_inputs,
-                run_oxlint,
-                disable_cpd: no_cpd,
-                disable_secrets: no_secrets,
-                disable_sonar_compat: no_sonar_compat,
-            })?;
+            let SonarCliArgs {
+                url: sonar_url,
+                token: sonar_token,
+                cf_client_id: sonar_cf_client_id,
+                cf_client_secret: sonar_cf_client_secret,
+                branch: sonar_branch,
+                pr: sonar_pr,
+                pr_base: sonar_pr_base,
+                project_key: sonar_project_key,
+                wait: sonar_wait,
+                strict: sonar_strict,
+                dump_zip: sonar_dump_zip,
+            } = *sonar;
+            let want_sonar = sonar_url.is_some() || sonar_dump_zip.is_some();
+            let sonar_capture = want_sonar.then_some(SonarCaptureOptions {
+                project_key_override: sonar_project_key,
+                branch_name: sonar_branch,
+                pull_request_key: sonar_pr,
+                target_branch_name: sonar_pr_base,
+            });
+            let (report, sonar_packages) = run_check_with_sonar(
+                &CheckOptions {
+                    repo_root: path,
+                    config_path: config,
+                    base_ref: base,
+                    staged,
+                    packages,
+                    extra_lcov,
+                    sarif_inputs,
+                    run_oxlint,
+                    disable_cpd: no_cpd,
+                    disable_secrets: no_secrets,
+                    disable_sonar_compat: no_sonar_compat,
+                },
+                sonar_capture.as_ref(),
+            )?;
+
+            if let Some(ref dump_dir) = sonar_dump_zip {
+                let n = dump_report_zips(&sonar_packages, dump_dir).with_context(|| {
+                    format!("failed writing Sonar ZIPs to {}", dump_dir.display())
+                })?;
+                eprintln!("oxgate: wrote {n} SonarQube report ZIP(s) to {}", dump_dir.display());
+            }
+
+            let mut sonar_failed = false;
+            if let Some(url) = sonar_url {
+                let cfg = SonarClientConfig {
+                    base_url: url,
+                    token: sonar_token,
+                    cf_access_client_id: sonar_cf_client_id,
+                    cf_access_client_secret: sonar_cf_client_secret,
+                    wait: sonar_wait,
+                    wait_timeout: Duration::from_mins(1),
+                };
+                let summary = publish_packages(&sonar_packages, &cfg);
+                eprintln!(
+                    "oxgate: published {}/{} SonarQube report(s) ({} error(s))",
+                    summary.submitted.len(),
+                    summary.submitted.len() + summary.errors.len(),
+                    summary.errors.len()
+                );
+                for sub in &summary.submitted {
+                    if let Some(ref st) = sub.ce_status {
+                        eprintln!(
+                            "  - {}: task {} ({}, {}ms)",
+                            sub.project_key, sub.task_id, st, sub.elapsed_ms
+                        );
+                    }
+                }
+                for (key, err) in &summary.errors {
+                    eprintln!("::warning::oxgate SonarQube publish failed for {key}: {err}");
+                }
+                if sonar_strict && !summary.errors.is_empty() {
+                    sonar_failed = true;
+                }
+            }
 
             if let Some(p) = markdown_out {
                 fs::write(&p, render_github_pr_comment(&report))
@@ -232,7 +348,7 @@ fn run() -> Result<ExitCode> {
             };
             print!("{rendered}");
 
-            if !no_fail && report.gate.status == GateStatus::Failed {
+            if sonar_failed || (!no_fail && report.gate.status == GateStatus::Failed) {
                 Ok(ExitCode::from(1))
             } else {
                 Ok(ExitCode::SUCCESS)
