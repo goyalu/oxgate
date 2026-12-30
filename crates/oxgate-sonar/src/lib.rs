@@ -294,4 +294,19 @@ const after = 42;
         assert_eq!(comments, 8);
         assert_eq!(ncloc_data, "1=1;4=1;5=1;7=1;9=1;10=1;11=1;13=1;14=1;15=1;16=1");
     }
+
+    #[test]
+    fn count_code_lines_fallback_handles_jsonc_and_broken_js() {
+        let jsonc = "{\n  // comment\n  /* block */ \"a\": 1\n}\n";
+        let (ncloc, comments, data) = report_zip::count_code_lines("tsconfig.json", jsonc);
+        assert_eq!(ncloc, 3);
+        assert_eq!(comments, 2);
+        assert_eq!(data, "1=1;3=1;4=1");
+
+        let broken_js = "// header\nexport const {{{ broken\n";
+        let (ncloc2, comments2, data2) = report_zip::count_code_lines("broken.ts", broken_js);
+        assert_eq!(ncloc2, 1);
+        assert_eq!(comments2, 1);
+        assert_eq!(data2, "2=1");
+    }
 }

@@ -134,15 +134,81 @@ pub fn count_code_lines(rel_path: &str, source: &str) -> (i32, i32, String) {
         }
     }
 
+    count_code_lines_fallback(source)
+}
+
+fn count_code_lines_fallback(source: &str) -> (i32, i32, String) {
     let mut ncloc = 0i32;
+    let mut comments = 0i32;
+    let mut in_block_comment = false;
     let mut ncloc_entries = Vec::new();
-    for (idx, raw) in lines.iter().enumerate() {
-        if !raw.trim().is_empty() {
+
+    for (idx, raw) in source.lines().enumerate() {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut has_code = false;
+        let mut has_comment = false;
+        let mut in_double = false;
+        let mut in_single = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                has_comment = true;
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_double || in_single {
+                has_code = true;
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if (in_double && b == b'"') || (in_single && b == b'\'') {
+                    in_double = false;
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                has_comment = true;
+                break;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                has_comment = true;
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            has_code = true;
+            if b == b'"' {
+                in_double = true;
+            } else if b == b'\'' {
+                in_single = true;
+            }
+            i += 1;
+        }
+
+        if has_comment {
+            comments += 1;
+        }
+        if has_code {
             ncloc += 1;
             ncloc_entries.push(format!("{}=1", idx + 1));
         }
     }
-    (ncloc, 0, ncloc_entries.join(";"))
+
+    (ncloc, comments, ncloc_entries.join(";"))
 }
 
 fn encode_delimited_stream<M: Message>(items: &[M]) -> Vec<u8> {
