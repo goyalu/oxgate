@@ -19,6 +19,7 @@ oxgate-secrets.workspace = true
 oxgate-sarif.workspace = true
 oxgate-deps.workspace = true
 oxgate-reporters.workspace = true
+oxgate-sonar.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 globset.workspace = true

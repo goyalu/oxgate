@@ -16,6 +16,7 @@ use oxgate_js::{
 };
 use oxgate_sarif::read_sarif_file;
 use oxgate_secrets::scan_secrets;
+use oxgate_sonar::{SonarFileInput, SonarPackageInput};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs;
@@ -48,15 +49,36 @@ struct FileWorkItem {
     secrets_only: bool,
 }
 
+struct SonarFileCapture {
+    rel_path: String,
+    total_lines: u32,
+    cognitive_complexity: Option<u32>,
+    is_test: bool,
+    source: String,
+}
+
 struct FileScanResult {
     package: Option<String>,
     total_lines: u32,
     findings: Vec<Finding>,
     cpd_file: Option<TokenizedFile>,
+    sonar_file: Option<SonarFileCapture>,
 }
 
-/// Execute the full parallel `oxgate` scan and Quality Gate evaluation.
-pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
+/// Optional SonarQube publish options passed into `run_check_with_sonar`.
+#[derive(Debug, Clone, Default)]
+pub struct SonarCaptureOptions {
+    pub project_key_override: Option<String>,
+    pub branch_name: Option<String>,
+    pub pull_request_key: Option<String>,
+    pub target_branch_name: Option<String>,
+}
+
+/// Execute `run_check`, optionally collecting `SonarPackageInput` payloads for SonarQube upload.
+pub fn run_check_with_sonar(
+    opts: &CheckOptions,
+    sonar_opts: Option<&SonarCaptureOptions>,
+) -> Result<(ScanReport, Vec<SonarPackageInput>)> {
     let start = Instant::now();
     if opts.staged && opts.run_oxlint {
         anyhow::bail!(
@@ -89,20 +111,23 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
 
     // Short-circuit cleanly when --staged sees no added/modified files in the git index.
     if opts.staged && new_code.as_ref().is_some_and(NewCodeMap::is_empty) {
-        return Ok(ScanReport {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            repo_root: repo_root.display().to_string(),
-            base_ref: display_base,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            files_analyzed: 0,
-            total_lines: 0,
-            suppressed_count: 0,
-            packages: Vec::new(),
-            findings: Vec::new(),
-            coverage: CoverageSummary::default(),
-            duplication: oxgate_core::DuplicationSummary::default(),
-            gate: GateResult { status: GateStatus::Passed, conditions: Vec::new() },
-        });
+        return Ok((
+            ScanReport {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                repo_root: repo_root.display().to_string(),
+                base_ref: display_base,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                files_analyzed: 0,
+                total_lines: 0,
+                suppressed_count: 0,
+                packages: Vec::new(),
+                findings: Vec::new(),
+                coverage: CoverageSummary::default(),
+                duplication: oxgate_core::DuplicationSummary::default(),
+                gate: GateResult { status: GateStatus::Passed, conditions: Vec::new() },
+            },
+            Vec::new(),
+        ));
     }
 
     // In `--staged` mode, enumerate paths and read repo/workspace configuration strictly from the
@@ -363,6 +388,7 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                     total_lines,
                     findings: Vec::new(),
                     cpd_file,
+                    sonar_file: None,
                 });
             }
 
@@ -449,17 +475,36 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
                 suppressed_counter.fetch_add(local_suppressed, Ordering::Relaxed);
             }
 
+            let sonar_file = if sonar_opts.is_some() && !item.secrets_only {
+                let cog_sum = if js_complexities.is_empty() {
+                    None
+                } else {
+                    Some(js_complexities.iter().map(|fc| fc.score).sum())
+                };
+                Some(SonarFileCapture {
+                    rel_path: item.rel_path.clone(),
+                    total_lines,
+                    cognitive_complexity: cog_sum,
+                    is_test: item.is_test,
+                    source: source.to_string(),
+                })
+            } else {
+                None
+            };
+
             Some(FileScanResult {
                 package: item.package.clone(),
                 total_lines,
                 findings: kept,
                 cpd_file,
+                sonar_file,
             })
         })
         .collect();
 
     let mut all_findings: Vec<Finding> = Vec::new();
     let mut cpd_inputs: Vec<TokenizedFile> = Vec::new();
+    let mut sonar_files_by_pkg: FxHashMap<String, Vec<SonarFileCapture>> = FxHashMap::default();
     let mut files_by_pkg: FxHashMap<String, (usize, u64)> = FxHashMap::default();
     let mut total_lines: u64 = 0;
 
@@ -470,6 +515,9 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
             let e = files_by_pkg.entry(pkg.clone()).or_insert((0, 0));
             e.0 += 1;
             e.1 += u64::from(r.total_lines);
+            if let Some(sf) = r.sonar_file {
+                sonar_files_by_pkg.entry(pkg.clone()).or_default().push(sf);
+            }
         }
         all_findings.extend(r.findings);
         if let Some(cf) = r.cpd_file {
@@ -688,22 +736,96 @@ pub fn run_check(opts: &CheckOptions) -> Result<ScanReport> {
         gate.status = GateStatus::Failed;
     }
 
+    let sonar_packages = if let Some(s_opts) = sonar_opts {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let head_sha = oxgate_core::resolve_git_rev(&repo_root, "HEAD");
+        let single_override =
+            if workspaces.len() == 1 { s_opts.project_key_override.as_deref() } else { None };
+        workspaces
+            .iter()
+            .map(|w| {
+                let raw_files = sonar_files_by_pkg.remove(&w.name).unwrap_or_default();
+                let prefix = if w.root.is_empty() { String::new() } else { format!("{}/", w.root) };
+                let files: Vec<SonarFileInput> = raw_files
+                    .into_iter()
+                    .map(|sf| {
+                        let pkg_rel = if prefix.is_empty() {
+                            sf.rel_path.clone()
+                        } else {
+                            sf.rel_path.strip_prefix(&prefix).unwrap_or(&sf.rel_path).to_string()
+                        };
+                        let coverage = coverage_data.files.get(&sf.rel_path).cloned();
+                        SonarFileInput {
+                            repo_rel_path: sf.rel_path,
+                            pkg_rel_path: pkg_rel,
+                            is_test: sf.is_test,
+                            total_lines: sf.total_lines,
+                            cognitive_complexity: sf.cognitive_complexity,
+                            source: sf.source,
+                            coverage,
+                        }
+                    })
+                    .collect();
+                let pkg_findings: Vec<Finding> = all_findings
+                    .iter()
+                    .filter(|f| f.package.as_deref() == Some(w.name.as_str()))
+                    .cloned()
+                    .collect();
+                let pkg_dups: Vec<oxgate_core::DuplicateBlock> = duplication
+                    .blocks
+                    .iter()
+                    .filter(|b| {
+                        b.package_a.as_deref() == Some(w.name.as_str())
+                            && b.package_b.as_deref() == Some(w.name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let project_key = single_override.unwrap_or(&w.name).to_string();
+                let project_name = if single_override.is_some() {
+                    project_key.clone()
+                } else {
+                    w.project_name.clone().unwrap_or_else(|| w.name.clone())
+                };
+                SonarPackageInput {
+                    project_key,
+                    project_name,
+                    project_version: None,
+                    analysis_date_ms: now_ms,
+                    scm_revision_id: head_sha.clone(),
+                    branch_name: s_opts.branch_name.clone(),
+                    pull_request_key: s_opts.pull_request_key.clone(),
+                    target_branch_name: s_opts.target_branch_name.clone(),
+                    files,
+                    findings: pkg_findings,
+                    duplicate_blocks: pkg_dups,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
-    Ok(ScanReport {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        repo_root: repo_root.display().to_string(),
-        base_ref: display_base,
-        elapsed_ms,
-        files_analyzed,
-        total_lines,
-        suppressed_count: suppressed_counter.load(Ordering::Relaxed),
-        packages: package_reports,
-        findings: all_findings,
-        coverage: repo_coverage,
-        duplication,
-        gate,
-    })
+    Ok((
+        ScanReport {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            repo_root: repo_root.display().to_string(),
+            base_ref: display_base,
+            elapsed_ms,
+            files_analyzed,
+            total_lines,
+            suppressed_count: suppressed_counter.load(Ordering::Relaxed),
+            packages: package_reports,
+            findings: all_findings,
+            coverage: repo_coverage,
+            duplication,
+            gate,
+        },
+        sonar_packages,
+    ))
 }
 
 fn resolve_requested_workspaces(
