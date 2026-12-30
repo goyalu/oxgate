@@ -134,10 +134,25 @@ pub fn count_code_lines(rel_path: &str, source: &str) -> (i32, i32, String) {
         }
     }
 
-    count_code_lines_fallback(source)
+    count_code_lines_fallback(rel_path, source)
 }
 
-fn count_code_lines_fallback(source: &str) -> (i32, i32, String) {
+fn count_code_lines_fallback(rel_path: &str, source: &str) -> (i32, i32, String) {
+    let lang = language_for_path(rel_path);
+    let allow_line_comment = matches!(lang, "js" | "ts" | "rust" | "json");
+    let allow_block_comment = matches!(lang, "js" | "ts" | "rust" | "json" | "css");
+    if !allow_line_comment && !allow_block_comment {
+        let mut ncloc = 0i32;
+        let mut ncloc_entries = Vec::new();
+        for (idx, raw) in source.lines().enumerate() {
+            if !raw.trim().is_empty() {
+                ncloc += 1;
+                ncloc_entries.push(format!("{}=1", idx + 1));
+            }
+        }
+        return (ncloc, 0, ncloc_entries.join(";"));
+    }
+
     let mut ncloc = 0i32;
     let mut comments = 0i32;
     let mut in_block_comment = false;
@@ -180,11 +195,11 @@ fn count_code_lines_fallback(source: &str) -> (i32, i32, String) {
                 i += 1;
                 continue;
             }
-            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            if allow_line_comment && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
                 has_comment = true;
                 break;
             }
-            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            if allow_block_comment && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                 has_comment = true;
                 in_block_comment = true;
                 i += 2;

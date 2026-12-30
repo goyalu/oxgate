@@ -308,5 +308,11 @@ const after = 42;
         assert_eq!(ncloc2, 1);
         assert_eq!(comments2, 1);
         assert_eq!(data2, "2=1");
+
+        let css = "/* banner */\n.hero { background: url(https://example.com/bg.png); }\n";
+        let (ncloc3, comments3, data3) = report_zip::count_code_lines("styles.css", css);
+        assert_eq!(ncloc3, 1);
+        assert_eq!(comments3, 1);
+        assert_eq!(data3, "2=1");
     }
 }
