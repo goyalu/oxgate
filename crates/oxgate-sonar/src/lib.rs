@@ -276,10 +276,14 @@ mod tests {
    end */ const b = 2;
 const c = '/* not a comment */'; // trailing
 // pure comment
+const tmpl = `hello
+/* still template text
+`;
+const after = 42;
 ";
         let (ncloc, comments, ncloc_data) = report_zip::count_code_lines(sample);
-        assert_eq!(ncloc, 3);
+        assert_eq!(ncloc, 7);
         assert_eq!(comments, 6);
-        assert_eq!(ncloc_data, "1=1;4=1;5=1");
+        assert_eq!(ncloc_data, "1=1;4=1;5=1;7=1;8=1;9=1;10=1");
     }
 }

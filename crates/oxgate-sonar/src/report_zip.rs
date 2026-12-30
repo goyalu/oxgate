@@ -73,6 +73,7 @@ pub fn count_code_lines(source: &str) -> (i32, i32, String) {
     let mut ncloc = 0i32;
     let mut comments = 0i32;
     let mut in_block_comment = false;
+    let mut in_template = false;
     let mut ncloc_entries = Vec::new();
 
     for (idx, raw) in source.lines().enumerate() {
@@ -83,7 +84,6 @@ pub fn count_code_lines(source: &str) -> (i32, i32, String) {
         let mut has_comment = false;
         let mut in_single = false;
         let mut in_double = false;
-        let mut in_template = false;
 
         while i < bytes.len() {
             let b = bytes[i];
